@@ -45,7 +45,12 @@
 #   an explicit unmount, on a schedule. A receive destination that can never
 #   mount cannot suffer mount-time metadata churn, so the phantom-write
 #   divergence above cannot occur no matter what else touches the box.
-{ config, lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 
 let
   cfg = config.nixbackup.destinations;
@@ -58,13 +63,15 @@ let
 in
 {
   options.nixbackup.destinations = {
-    enable = lib.mkEnableOption
-      "enforce receive-destination invariants (canmount=noauto, readonly=on, unmounted) on backup destination datasets, with a boot + timer oneshot re-asserting them";
+    enable = lib.mkEnableOption "enforce receive-destination invariants (canmount=noauto, readonly=on, unmounted) on backup destination datasets, with a boot + timer oneshot re-asserting them";
 
     datasets = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
-      example = [ "tank/backups/dbs" "tank/backups/office" ];
+      example = [
+        "tank/backups/dbs"
+        "tank/backups/office"
+      ];
       description = ''
         ZFS datasets that are backup RECEIVE destinations -- the target side
         of a `zfs send | zfs receive` pipeline, never a live/source dataset.

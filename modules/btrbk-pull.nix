@@ -27,7 +27,12 @@
 # (`retain` there) must outlive the gap between two pulls here, or no
 # shared parent survives on the remote side and every pull degrades from a
 # cheap incremental send to an expensive full one.
-{ config, lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 
 let
   cfg = config.nixbackup.btrbkPull;

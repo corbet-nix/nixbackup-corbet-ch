@@ -6,10 +6,14 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
   };
 
-  outputs = { self, nixpkgs }:
+  outputs =
+    { self, nixpkgs }:
     let
       lib = nixpkgs.lib;
-      systems = [ "x86_64-linux" "aarch64-linux" ];
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
+      ];
       forAllSystems = f: lib.genAttrs systems f;
     in
     {
@@ -72,7 +76,8 @@
       # The word "tested" in the description above is earned here. Two of these
       # do more than evaluate: they assert the specific behaviours whose absence
       # would be invisible in review and silent in production.
-      checks = forAllSystems (system:
+      checks = forAllSystems (
+        system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
 
@@ -83,15 +88,20 @@
           # "TESTING NOTE" for why lib.nixosSystem can evaluate it at all.
           host = lib.nixosSystem {
             inherit system;
-            modules = lib.attrValues self.nixosModules
-              ++ [ ./modules/snapper-backup.nix ./examples/host/configuration.nix ];
+            modules = lib.attrValues self.nixosModules ++ [
+              ./modules/snapper-backup.nix
+              ./examples/host/configuration.nix
+            ];
           };
 
           units = host.config.systemd.services;
 
           bareStubs = {
             boot.loader.grub.enable = false;
-            fileSystems."/" = { device = "none"; fsType = "tmpfs"; };
+            fileSystems."/" = {
+              device = "none";
+              fsType = "tmpfs";
+            };
             system.stateVersion = "25.05";
           };
 
@@ -102,21 +112,26 @@
           # `.drvPath`, not by a bare `seq` of the `system.build.toplevel`
           # attrset -- see the option's own consumer (the `script`
           # attribute the missing value would have to render into).
-          buildFailsWith = modulePath: extraConfig:
+          buildFailsWith =
+            modulePath: extraConfig:
             !(builtins.tryEval (
-              builtins.seq
-                (builtins.unsafeDiscardStringContext
-                  (lib.nixosSystem {
-                    inherit system;
-                    modules = [ modulePath extraConfig bareStubs ];
-                  }).config.system.build.toplevel.drvPath)
-                true
+              builtins.seq (builtins.unsafeDiscardStringContext
+                (lib.nixosSystem {
+                  inherit system;
+                  modules = [
+                    modulePath
+                    extraConfig
+                    bareStubs
+                  ];
+                }).config.system.build.toplevel.drvPath
+              ) true
             )).success;
 
           # A check over generated shell: hand the script to a derivation and
           # assert against it. Each assertion carries the reason it exists, so a
           # failure tells you what breaks rather than only what changed.
-          assertScript = name: script: assertions:
+          assertScript =
+            name: script: assertions:
             pkgs.runCommand "nixbackup-check-${name}"
               {
                 inherit script;
@@ -147,9 +162,9 @@
           #    keeping it makes this BUILD an entire NixOS system rather than
           #    evaluate one — minutes and a multi-gigabyte download versus
           #    seconds.
-          modules-evaluate =
-            pkgs.writeText "nixbackup-host-drvpath"
-              (builtins.unsafeDiscardStringContext host.config.system.build.toplevel.drvPath);
+          modules-evaluate = pkgs.writeText "nixbackup-host-drvpath" (
+            builtins.unsafeDiscardStringContext host.config.system.build.toplevel.drvPath
+          );
 
           # A monotonic interval must acquire a baseline every time its timer
           # unit is activated. OnBootSec can already be behind us when the
@@ -181,13 +196,12 @@
                   every = "1d";
                 }
               ];
-              safe = c:
-                let t = timers.${c.name}.timerConfig;
+              safe =
+                c:
+                let
+                  t = timers.${c.name}.timerConfig;
                 in
-                t.OnActiveSec == c.first
-                && t.OnUnitActiveSec == c.every
-                && !(t ? OnBootSec)
-                && !(t ? Persistent);
+                t.OnActiveSec == c.first && t.OnUnitActiveSec == c.every && !(t ? OnBootSec) && !(t ? Persistent);
             in
             if builtins.all safe cases then
               pkgs.runCommand "nixbackup-check-interval-timers-rearm" { } "echo ok > $out"
@@ -201,77 +215,75 @@
           #    set LOCALLY, because a local property beats one carried in by a
           #    received stream; dropping `-s local` would look identical in review
           #    and quietly stop working.
-          destinations-enforce-invariants =
-            assertScript "destinations" units.nixbackup-destinations.script [
-              {
-                name = "pins canmount=noauto";
-                test = ''grep -q "zfs set canmount=noauto" ./script.sh'';
-                why = "without it a received dataset auto-mounts on the next import";
-              }
-              {
-                name = "pins readonly=on";
-                test = ''grep -q "zfs set readonly=on" ./script.sh'';
-                why = "a writable destination invites the write that breaks replication";
-              }
-              {
-                name = "compares against the LOCAL property source";
-                test = ''[ "$(grep -c -- "-s local" ./script.sh)" -ge 2 ]'';
-                why = "an inherited value satisfies a naive check while losing to a received stream";
-              }
-              {
-                name = "unmounts a destination that is already mounted";
-                test = ''grep -qE "zfs unmount|umount" ./script.sh'';
-                why = "canmount=noauto only prevents FUTURE mounts; an already-mounted dataset stays mounted";
-              }
-            ];
+          destinations-enforce-invariants = assertScript "destinations" units.nixbackup-destinations.script [
+            {
+              name = "pins canmount=noauto";
+              test = ''grep -q "zfs set canmount=noauto" ./script.sh'';
+              why = "without it a received dataset auto-mounts on the next import";
+            }
+            {
+              name = "pins readonly=on";
+              test = ''grep -q "zfs set readonly=on" ./script.sh'';
+              why = "a writable destination invites the write that breaks replication";
+            }
+            {
+              name = "compares against the LOCAL property source";
+              test = ''[ "$(grep -c -- "-s local" ./script.sh)" -ge 2 ]'';
+              why = "an inherited value satisfies a naive check while losing to a received stream";
+            }
+            {
+              name = "unmounts a destination that is already mounted";
+              test = ''grep -qE "zfs unmount|umount" ./script.sh'';
+              why = "canmount=noauto only prevents FUTURE mounts; an already-mounted dataset stays mounted";
+            }
+          ];
 
           # 3. Freshness must MIN-reduce across datasets. The module's own header
           #    calls this out: a recursive snapshot listing reduced with `tail -1`
           #    is a MAX, and one fresh child then keeps an entire dead subtree
           #    green. That failure is invisible — the dashboard reads healthy — so
           #    it is exactly the regression worth pinning in CI.
-          monitor-min-reduces-freshness =
-            assertScript "monitor" units.nixbackup-monitor.script [
-              {
-                # The `-ge 1` half is not redundant. Comparing two counts alone
-                # passes when both are zero, so a rewrite that renamed the listing
-                # entirely would satisfy the equality and prove nothing.
-                name = "every snapshot listing is depth-limited (and there is at least one)";
-                test = ''
-                  total=$(grep -c "zfs list -t snapshot" ./script.sh)
-                  scoped=$(grep "zfs list -t snapshot" ./script.sh | grep -c -- "-d 1")
-                  [ "$total" -ge 1 ] && [ "$total" = "$scoped" ]'';
-                why = "a recursive listing turns per-dataset freshness into a pool-wide MAX";
-              }
-              {
-                name = "reduces across datasets by taking the OLDEST";
-                test = ''grep -q -- '-lt "$oldest"' ./script.sh'';
-                why = "reducing by newest lets one fresh child mask a dead subtree";
-              }
-              {
-                # The example host sets pushUrlSuffix = "/external", so this
-                # pins ORDER, not just presence: key, then suffix, then the
-                # query string.
-                name = "composes the push URL as <base>/<key><suffix>?<query>";
-                test = ''grep -q -- '"\$PUSHURL/\$key\$PUSHSUFFIX?success=' ./script.sh'';
-                why = "an endpoint whose push path continues past the key (…/<key>/external) is unreachable if the key is always last, and a suffix landing after the query string would be sent as part of the error text instead";
-              }
-              {
-                name = "carries the caller's own pushUrlSuffix through verbatim";
-                test = ''grep -qE "^PUSHSUFFIX='?/external'?$" ./script.sh'';
-                why = "substituting a baked-in default here would silently push every verdict at the wrong URL, which fails the same way an unreachable endpoint does -- as silence";
-              }
-              {
-                # Both call sites: the zfs-dynamic deadline and the
-                # journalCheck log-scan window.
-                name = "passes the cadence weekday list as ONE quoted argument, with zero-padded HH MM";
-                test = ''
-                  calls=$(grep -cF -- "=\$(expected_run_epoch " ./script.sh)
-                  wellformed=$(grep -cF -- "=\$(expected_run_epoch '1 2 3 4 5' 03 00)" ./script.sh)
-                  [ "$calls" -ge 2 ] && [ "$calls" = "$wellformed" ]'';
-                why = "unquoted, the weekday list word-splits and the function reads dows=1 hh=2 mm=3 -- a cadence nobody configured, silently, and a target that died on Tuesday still reports green";
-              }
-            ];
+          monitor-min-reduces-freshness = assertScript "monitor" units.nixbackup-monitor.script [
+            {
+              # The `-ge 1` half is not redundant. Comparing two counts alone
+              # passes when both are zero, so a rewrite that renamed the listing
+              # entirely would satisfy the equality and prove nothing.
+              name = "every snapshot listing is depth-limited (and there is at least one)";
+              test = ''
+                total=$(grep -c "zfs list -t snapshot" ./script.sh)
+                scoped=$(grep "zfs list -t snapshot" ./script.sh | grep -c -- "-d 1")
+                [ "$total" -ge 1 ] && [ "$total" = "$scoped" ]'';
+              why = "a recursive listing turns per-dataset freshness into a pool-wide MAX";
+            }
+            {
+              name = "reduces across datasets by taking the OLDEST";
+              test = ''grep -q -- '-lt "$oldest"' ./script.sh'';
+              why = "reducing by newest lets one fresh child mask a dead subtree";
+            }
+            {
+              # The example host sets pushUrlSuffix = "/external", so this
+              # pins ORDER, not just presence: key, then suffix, then the
+              # query string.
+              name = "composes the push URL as <base>/<key><suffix>?<query>";
+              test = ''grep -q -- '"\$PUSHURL/\$key\$PUSHSUFFIX?success=' ./script.sh'';
+              why = "an endpoint whose push path continues past the key (…/<key>/external) is unreachable if the key is always last, and a suffix landing after the query string would be sent as part of the error text instead";
+            }
+            {
+              name = "carries the caller's own pushUrlSuffix through verbatim";
+              test = ''grep -qE "^PUSHSUFFIX='?/external'?$" ./script.sh'';
+              why = "substituting a baked-in default here would silently push every verdict at the wrong URL, which fails the same way an unreachable endpoint does -- as silence";
+            }
+            {
+              # Both call sites: the zfs-dynamic deadline and the
+              # journalCheck log-scan window.
+              name = "passes the cadence weekday list as ONE quoted argument, with zero-padded HH MM";
+              test = ''
+                calls=$(grep -cF -- "=\$(expected_run_epoch " ./script.sh)
+                wellformed=$(grep -cF -- "=\$(expected_run_epoch '1 2 3 4 5' 03 00)" ./script.sh)
+                [ "$calls" -ge 2 ] && [ "$calls" = "$wellformed" ]'';
+              why = "unquoted, the weekday list word-splits and the function reads dows=1 hh=2 mm=3 -- a cadence nobody configured, silently, and a target that died on Tuesday still reports green";
+            }
+          ];
 
           # 3a. Destination membership is a lifecycle signal, not freshness.
           #     A source disappearing while its replica is retained must name
@@ -329,7 +341,12 @@
                 MOCK_ZFS
                 chmod +x ./mockbin/zfs
 
-                export PATH="$PWD/mockbin:${lib.makeBinPath [ pkgs.coreutils pkgs.gawk ]}"
+                export PATH="$PWD/mockbin:${
+                  lib.makeBinPath [
+                    pkgs.coreutils
+                    pkgs.gawk
+                  ]
+                }"
                 fail=""
                 oldest=""
                 . ./dynamic-scan.sh
@@ -550,41 +567,43 @@
           # 5. localSnapshots must wire the CALLER's `retain`, not its own
           #    module default (24) -- the example host sets 48.
           localsnapshots-retain-is-wired =
-            assertScript "local-snapshots" units.nixbackup-local-snapshots.script [
-              {
-                name = "retires past the CALLER's retain count (48), not the module default (24)";
-                test = ''grep -q -- "head -n -48" ./script.sh'';
-                why = "hardcoding the module's own default here would silently ignore every caller's own nixbackup.localSnapshots.retain";
-              }
-              {
-                name = "snapshots are read-only (-r)";
-                test = ''grep -q -- "btrfs subvolume snapshot -r" ./script.sh'';
-                why = "a writable snapshot can itself be mutated, defeating the point of a fixed replication source";
-              }
-            ];
+            assertScript "local-snapshots" units.nixbackup-local-snapshots.script
+              [
+                {
+                  name = "retires past the CALLER's retain count (48), not the module default (24)";
+                  test = ''grep -q -- "head -n -48" ./script.sh'';
+                  why = "hardcoding the module's own default here would silently ignore every caller's own nixbackup.localSnapshots.retain";
+                }
+                {
+                  name = "snapshots are read-only (-r)";
+                  test = ''grep -q -- "btrfs subvolume snapshot -r" ./script.sh'';
+                  why = "a writable snapshot can itself be mutated, defeating the point of a fixed replication source";
+                }
+              ];
 
           # 6. btrbkPull: the newest RECEIVED snapshot is never a retention
           #    candidate (it is tomorrow's incremental parent), and a
           #    missing shared parent falls back to a full send rather than
           #    failing outright.
           btrbkpull-preserves-newest-and-falls-back-to-full-send =
-            assertScript "btrbk-pull" units.nixbackup-btrbk-pull.script [
-              {
-                name = "never retires the newest received snapshot";
-                test = ''grep -q -- '\[ "\$old" = "\$NEWEST" \] && continue' ./script.sh'';
-                why = "the newest received snapshot is the parent for the NEXT incremental pull; deleting it forces every future pull to a full send";
-              }
-              {
-                name = "falls back to a full send when no shared parent exists";
-                test = ''grep -q "FULL send" ./script.sh'';
-                why = "without an explicit fallback, a broken parent chain (e.g. the remote's own retention already expired it) would fail the pull outright instead of degrading to a full send";
-              }
-              {
-                name = "ships compressed extents as-is (--compressed-data)";
-                test = ''[ "$(grep -c -- "--compressed-data" ./script.sh)" -ge 2 ]'';
-                why = "decompressing and recompressing on every pull burns CPU for data that is already compressed on disk";
-              }
-            ];
+            assertScript "btrbk-pull" units.nixbackup-btrbk-pull.script
+              [
+                {
+                  name = "never retires the newest received snapshot";
+                  test = ''grep -q -- '\[ "\$old" = "\$NEWEST" \] && continue' ./script.sh'';
+                  why = "the newest received snapshot is the parent for the NEXT incremental pull; deleting it forces every future pull to a full send";
+                }
+                {
+                  name = "falls back to a full send when no shared parent exists";
+                  test = ''grep -q "FULL send" ./script.sh'';
+                  why = "without an explicit fallback, a broken parent chain (e.g. the remote's own retention already expired it) would fail the pull outright instead of degrading to a full send";
+                }
+                {
+                  name = "ships compressed extents as-is (--compressed-data)";
+                  test = ''[ "$(grep -c -- "--compressed-data" ./script.sh)" -ge 2 ]'';
+                  why = "decompressing and recompressing on every pull burns CPU for data that is already compressed on disk";
+                }
+              ];
 
           # 7. Required, no-default options actually fail the build when
           #    omitted -- proven in BOTH directions, not just "it evaluates
@@ -665,14 +684,16 @@
           #     consumer can wire it into a reconciler unconditionally.
           snapperbackup-distro-gates-the-template-package =
             let
-              archPkgsFor = distro: (lib.nixosSystem {
-                inherit system;
-                modules = [
-                  ./modules/snapper-backup.nix
-                  { nixbackup.snapperBackup.distro = distro; }
-                  bareStubs
-                ];
-              }).config.nixbackup.snapperBackup.archPackages;
+              archPkgsFor =
+                distro:
+                (lib.nixosSystem {
+                  inherit system;
+                  modules = [
+                    ./modules/snapper-backup.nix
+                    { nixbackup.snapperBackup.distro = distro; }
+                    bareStubs
+                  ];
+                }).config.nixbackup.snapperBackup.archPackages;
               onArch = archPkgsFor "arch";
               onCachyos = archPkgsFor "cachyos";
               # A typo in a free-form value would resolve to "publish nothing" and be invisible;
@@ -680,8 +701,7 @@
               # `archPackages` rather than `system.build.toplevel`, deliberately: nothing in a
               # bare toplevel consumes this option, so an unforced type constraint is no
               # constraint at all -- the check has to read the value it claims is protected.
-              typoRejected = !(builtins.tryEval
-                (builtins.seq (archPkgsFor "cachyOS") true)).success;
+              typoRejected = !(builtins.tryEval (builtins.seq (archPkgsFor "cachyOS") true)).success;
             in
             if onArch == [ ] && onCachyos == [ "cachyos-snapper-support" ] && typoRejected then
               pkgs.runCommand "nixbackup-check-snapperbackup-distro" { } "echo ok > $out"
@@ -696,7 +716,8 @@
           #    matters here, not just presence -- this pins the order.
           snapperbackup-dropin-clears-before-setting-oncalendar =
             let
-              text = host.config.environment.etc."systemd/system/snapper-backup.timer.d/50-declared-schedule.conf".text;
+              text =
+                host.config.environment.etc."systemd/system/snapper-backup.timer.d/50-declared-schedule.conf".text;
               hasOrderedClear = lib.strings.hasInfix "OnCalendar=\nOnCalendar=hourly" text;
             in
             if hasOrderedClear then
@@ -726,8 +747,9 @@
               pkgs.runCommand "nixbackup-check-snapperbackup-json" { } "echo ok > $out"
             else
               throw "nixbackup.snapperBackup: expected the rendered JSON's target-path to be targetPathPrefix/targetSubvolume, ssh-host to be targetHost, and target-<tool>-bin keys to have no doubled -bin-bin suffix, got:\n${text}";
-        });
+        }
+      );
 
-      formatter = forAllSystems (system: nixpkgs.legacyPackages.${system}.nixpkgs-fmt);
+      formatter = forAllSystems (system: nixpkgs.legacyPackages.${system}.nixfmt-rfc-style);
     };
 }

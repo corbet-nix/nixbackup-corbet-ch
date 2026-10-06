@@ -75,7 +75,10 @@
     targets = {
       example-leaves = {
         kind = "zfs-leaves";
-        paths = [ "example-cold/backups/host-a" "example-cold/backups/host-b" ];
+        paths = [
+          "example-cold/backups/host-a"
+          "example-cold/backups/host-b"
+        ];
         maxAgeHours = 26;
       };
       # `cadence` (not the flat maxAgeHours fallback) on purpose: it is the
@@ -89,7 +92,13 @@
         # Any other destination-only dataset remains an actionable failure.
         retainedDestinationPatterns = [ "example-cold/backups/data/retained" ];
         cadence = {
-          weekdays = [ "Mon" "Tue" "Wed" "Thu" "Fri" ];
+          weekdays = [
+            "Mon"
+            "Tue"
+            "Wed"
+            "Thu"
+            "Fri"
+          ];
           atHour = 3;
           atMinute = 0;
           slackHours = 7;
@@ -107,9 +116,18 @@
     # prefixes -- neither is reachable through `targets` alone.
     journalChecks.example-journal = {
       unit = "example-replication.service";
-      patterns = [ "cannot send" "cannot receive" ];
+      patterns = [
+        "cannot send"
+        "cannot receive"
+      ];
       since = {
-        weekdays = [ "Mon" "Tue" "Wed" "Thu" "Fri" ];
+        weekdays = [
+          "Mon"
+          "Tue"
+          "Wed"
+          "Thu"
+          "Fri"
+        ];
         atHour = 3;
         atMinute = 0;
       };

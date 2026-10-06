@@ -43,7 +43,12 @@
 # destination this module creates is compliant with that invariant from the
 # moment it exists, whether or not `nixbackup.destinations` is also enabled
 # to keep re-asserting it later.
-{ config, lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 
 let
   cfg = config.nixbackup.autobootstrap;
@@ -57,8 +62,7 @@ let
 in
 {
   options.nixbackup.autobootstrap = {
-    enable = lib.mkEnableOption
-      "bootstrap missing replication-destination datasets, discovered at runtime from ZFS user-properties, via one zfs send -w | zfs receive -u per missing child";
+    enable = lib.mkEnableOption "bootstrap missing replication-destination datasets, discovered at runtime from ZFS user-properties, via one zfs send -w | zfs receive -u per missing child";
 
     sourcePool = lib.mkOption {
       type = lib.types.str;

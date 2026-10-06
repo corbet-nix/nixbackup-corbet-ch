@@ -27,15 +27,19 @@
 # full send — expensive, and if this host pays for egress, a real cost. See
 # `btrbk-pull.nix`'s own header for the mechanics of how that parent match
 # actually works.
-{ config, lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 
 let
   cfg = config.nixbackup.localSnapshots;
 in
 {
   options.nixbackup.localSnapshots = {
-    enable = lib.mkEnableOption
-      "local, retained, read-only btrfs snapshots of `source`, for a remote puller to pick up over its own SSH connection";
+    enable = lib.mkEnableOption "local, retained, read-only btrfs snapshots of `source`, for a remote puller to pick up over its own SSH connection";
 
     source = lib.mkOption {
       type = lib.types.path;

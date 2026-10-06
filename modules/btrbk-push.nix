@@ -23,7 +23,12 @@
 # when this host is the less-trusted one (a public-internet-facing box).
 # Use whichever trust shape matches the host; this repo ships both rather
 # than forcing one.
-{ config, lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 
 let
   cfg = config.nixbackup.btrbkPush;
@@ -101,7 +106,11 @@ in
     };
 
     incremental = lib.mkOption {
-      type = lib.types.enum [ "yes" "strict" "no" ];
+      type = lib.types.enum [
+        "yes"
+        "strict"
+        "no"
+      ];
       default = "strict";
       description = ''
         btrbk's own `incremental` setting. `"strict"` (the default here)

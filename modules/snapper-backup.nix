@@ -46,7 +46,12 @@
 # `optionalAttrs`, never unconditionally. This is a testing convenience, not a
 # claim that the module is meant to run on real NixOS -- see the top of this
 # header for why it structurally shouldn't need to.
-{ config, lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 
 let
   cfg = config.nixbackup.snapperBackup;
@@ -55,17 +60,22 @@ let
   # more robust than probing whether some other option is an extensible attrset.
   isSystemManager = builtins.hasAttr "system-manager" config;
 
-  mkBackupJson = name: b: builtins.toJSON ({
-    config = name;
-    automatic = true;
-    "target-mode" = "ssh-push";
-    "source-path" = b.sourcePath;
-    "target-path" = "${cfg.targetPathPrefix}/${b.targetSubvolume}";
-    "ssh-host" = cfg.targetHost;
-    "ssh-user" = cfg.targetUser;
-    "ssh-identity" = cfg.sshIdentityFile;
-    "send-compressed-data" = true;
-  } // (lib.mapAttrs' (n: v: lib.nameValuePair "target-${n}-bin" v) cfg.targetToolBins));
+  mkBackupJson =
+    name: b:
+    builtins.toJSON (
+      {
+        config = name;
+        automatic = true;
+        "target-mode" = "ssh-push";
+        "source-path" = b.sourcePath;
+        "target-path" = "${cfg.targetPathPrefix}/${b.targetSubvolume}";
+        "ssh-host" = cfg.targetHost;
+        "ssh-user" = cfg.targetUser;
+        "ssh-identity" = cfg.sshIdentityFile;
+        "send-compressed-data" = true;
+      }
+      // (lib.mapAttrs' (n: v: lib.nameValuePair "target-${n}-bin" v) cfg.targetToolBins)
+    );
 in
 {
   options.nixbackup.snapperBackup = {
@@ -110,8 +120,8 @@ in
       type = lib.types.lines;
       default = "";
       example = ''
-            ProxyCommand /path/to/lan-first-fallback-probe
-            ConnectTimeout 10
+        ProxyCommand /path/to/lan-first-fallback-probe
+        ConnectTimeout 10
       '';
       description = ''
         Extra lines rendered directly into the generated ssh_config.d
@@ -157,18 +167,20 @@ in
     };
 
     backups = lib.mkOption {
-      type = lib.types.attrsOf (lib.types.submodule {
-        options = {
-          sourcePath = lib.mkOption {
-            type = lib.types.path;
-            description = "Local path this snapper config snapshots (must match the snapper config's own SUBVOLUME).";
+      type = lib.types.attrsOf (
+        lib.types.submodule {
+          options = {
+            sourcePath = lib.mkOption {
+              type = lib.types.path;
+              description = "Local path this snapper config snapshots (must match the snapper config's own SUBVOLUME).";
+            };
+            targetSubvolume = lib.mkOption {
+              type = lib.types.str;
+              description = "Subvolume name under targetPathPrefix this backup lands in on the receiver.";
+            };
           };
-          targetSubvolume = lib.mkOption {
-            type = lib.types.str;
-            description = "Subvolume name under targetPathPrefix this backup lands in on the receiver.";
-          };
-        };
-      });
+        }
+      );
       default = { };
       example = {
         root = {
@@ -209,7 +221,10 @@ in
     # for a distro this module actually knows carries it, and a typo fails evaluation instead of
     # failing a reconcile. The default is the one answer that publishes nothing.
     distro = lib.mkOption {
-      type = lib.types.enum [ "arch" "cachyos" ];
+      type = lib.types.enum [
+        "arch"
+        "cachyos"
+      ];
       default = "arch";
       example = "cachyos";
       description = ''
@@ -248,57 +263,64 @@ in
   # without enabling the backup machinery is a legitimate thing for a consumer to do anyway.
   config = lib.mkMerge [
     {
-      nixbackup.snapperBackup.archPackages = {
-        arch = [ ];
-        cachyos = [ "cachyos-snapper-support" ];
-      }.${cfg.distro};
+      nixbackup.snapperBackup.archPackages =
+        {
+          arch = [ ];
+          cachyos = [ "cachyos-snapper-support" ];
+        }
+        .${cfg.distro};
     }
 
     (lib.mkIf cfg.enable {
-    environment.etc =
-      (lib.mapAttrs'
-        (name: b: lib.nameValuePair "snapper/backup-configs/${name}.json" ({
-          text = (mkBackupJson name b) + "\n";
-        } // lib.optionalAttrs isSystemManager { replaceExisting = true; }))
-        cfg.backups)
-      // {
-        "ssh/ssh_config.d/40-nixbackup-snapper-backup.conf" = {
-          text = ''
+      environment.etc =
+        (lib.mapAttrs' (
+          name: b:
+          lib.nameValuePair "snapper/backup-configs/${name}.json" (
+            {
+              text = (mkBackupJson name b) + "\n";
+            }
+            // lib.optionalAttrs isSystemManager { replaceExisting = true; }
+          )
+        ) cfg.backups)
+        // {
+          "ssh/ssh_config.d/40-nixbackup-snapper-backup.conf" = {
+            text = ''
+              # Managed by nixbackup (nixbackup.snapperBackup).
+              Host ${cfg.targetHost}
+                  User ${cfg.targetUser}
+                  IdentityFile ${cfg.sshIdentityFile}
+              ${cfg.sshExtraConfig}
+            '';
+          }
+          // lib.optionalAttrs isSystemManager { replaceExisting = true; };
+
+          "systemd/system/snapper-backup.timer.d/50-declared-schedule.conf".text = ''
             # Managed by nixbackup (nixbackup.snapperBackup).
-            Host ${cfg.targetHost}
-                User ${cfg.targetUser}
-                IdentityFile ${cfg.sshIdentityFile}
-            ${cfg.sshExtraConfig}
+            [Timer]
+            OnCalendar=
+            OnCalendar=${cfg.onCalendar}
           '';
-        } // lib.optionalAttrs isSystemManager { replaceExisting = true; };
+        };
 
-        "systemd/system/snapper-backup.timer.d/50-declared-schedule.conf".text = ''
-          # Managed by nixbackup (nixbackup.snapperBackup).
-          [Timer]
-          OnCalendar=
-          OnCalendar=${cfg.onCalendar}
-        '';
+      # Writing the drop-in above does not apply it -- systemd needs a daemon-reload
+      # AND the already-active timer needs restarting to pick up the new definition.
+      # Restarting the *timer* is safe regardless of whether a backup happens to be
+      # mid-transfer at that moment: it only resets the timer's own schedule state,
+      # never touches an in-flight snapper-backup.service run.
+      systemd.services.nixbackup-snapper-backup-reapply = {
+        description = "Re-apply the declared snapper-backup.timer schedule after a change";
+        after = [ "snapper-backup.timer" ];
+        wantedBy = [ "multi-user.target" ];
+        restartTriggers = [
+          config.environment.etc."systemd/system/snapper-backup.timer.d/50-declared-schedule.conf".source
+        ];
+        serviceConfig = {
+          Type = "oneshot";
+          RemainAfterExit = true;
+          ExecStart = "/usr/bin/systemctl daemon-reload";
+          ExecStartPost = "/usr/bin/systemctl restart snapper-backup.timer";
+        };
       };
-
-    # Writing the drop-in above does not apply it -- systemd needs a daemon-reload
-    # AND the already-active timer needs restarting to pick up the new definition.
-    # Restarting the *timer* is safe regardless of whether a backup happens to be
-    # mid-transfer at that moment: it only resets the timer's own schedule state,
-    # never touches an in-flight snapper-backup.service run.
-    systemd.services.nixbackup-snapper-backup-reapply = {
-      description = "Re-apply the declared snapper-backup.timer schedule after a change";
-      after = [ "snapper-backup.timer" ];
-      wantedBy = [ "multi-user.target" ];
-      restartTriggers = [
-        config.environment.etc."systemd/system/snapper-backup.timer.d/50-declared-schedule.conf".source
-      ];
-      serviceConfig = {
-        Type = "oneshot";
-        RemainAfterExit = true;
-        ExecStart = "/usr/bin/systemctl daemon-reload";
-        ExecStartPost = "/usr/bin/systemctl restart snapper-backup.timer";
-      };
-    };
     })
   ];
 }
