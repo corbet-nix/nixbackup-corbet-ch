@@ -369,6 +369,85 @@
                 echo "destination-only lifecycle is classified correctly" > $out
               '';
 
+          # 3a2. A source leaf whose destination dataset does not exist (a dataset made since the last bootstrap run) must become a
+          #      FINDING ("missing-on-dest", "no-snapshot"), never an abort: the unit script runs under `set -e` and `pipefail`, so
+          #      `e=$(zfs list ... | sort | tail -1)` of a missing dataset used to end the whole monitor silently (exit 1, nothing logged),
+          #      and every row after it (znapzend-zfs, znapzend-journal, zpool-scrub ...) stopped reporting for days (2026-10-28).
+          monitor-dynamic-survives-a-source-without-a-destination =
+            pkgs.runCommand "nixbackup-check-monitor-missing-destination"
+              {
+                script = units.nixbackup-monitor.script;
+                passAsFile = [ "script" ];
+              }
+              ''
+                cp "$scriptPath" ./script.sh
+                sed -n '/ZFS_DYNAMIC_SCAN_BEGIN/,/ZFS_DYNAMIC_SCAN_END/p' ./script.sh > ./dynamic-scan.sh
+                [ -s ./dynamic-scan.sh ] || {
+                  echo "FAIL — could not extract the zfs-dynamic scan" >&2
+                  exit 1
+                }
+
+                mkdir ./mockbin
+                cat > ./mockbin/zfs <<'MOCK_ZFS'
+                #!${pkgs.bash}/bin/bash
+                case "$*" in
+                  "get -s local -Ho name,value org.nixbackup:enabled -r example-hot")
+                    printf '%s\n' 'example-hot/data on'
+                    ;;
+                  "get -Ho value org.nixbackup:destination example-hot/data")
+                    printf '%s\n' 'example-cold/backups/data'
+                    ;;
+                  "list -H -o name -r example-hot/data")
+                    printf '%s\n' 'example-hot/data' 'example-hot/data/live' 'example-hot/data/new'
+                    ;;
+                  "list -H -o name example-cold/backups/data")
+                    printf '%s\n' 'example-cold/backups/data'
+                    ;;
+                  "list -H -o name example-cold/backups/data/live")
+                    printf '%s\n' 'example-cold/backups/data/live'
+                    ;;
+                  "list -H -o name -r example-cold/backups/data")
+                    printf '%s\n' 'example-cold/backups/data' 'example-cold/backups/data/live'
+                    ;;
+                  "list -t snapshot -H -o creation -p -d 1 example-cold/backups/data/live")
+                    printf '%s\n' 200
+                    ;;
+                  *)
+                    # a dataset that does not exist: zfs says so on stderr and exits 1
+                    echo "cannot open '$*': dataset does not exist" >&2
+                    exit 1
+                    ;;
+                esac
+                MOCK_ZFS
+                chmod +x ./mockbin/zfs
+
+                export PATH="$PWD/mockbin:${
+                  lib.makeBinPath [
+                    pkgs.coreutils
+                    pkgs.gawk
+                  ]
+                }"
+                # exactly the shell options of the real unit script
+                set -e
+                set -uo pipefail
+                fail=""
+                oldest=""
+                . ./dynamic-scan.sh
+
+                case "$fail" in
+                  *"example-cold/backups/data/new(missing-on-dest)"*"example-cold/backups/data/new(no-snapshot)"*)
+                    echo "ok   — a source without a destination is named, the scan goes on"
+                    ;;
+                  *)
+                    echo "FAIL — findings were '$fail'" >&2
+                    exit 1
+                    ;;
+                esac
+                [ "$oldest" = 200 ] || { echo "FAIL — freshness was '$oldest', wanted 200" >&2; exit 1; }
+
+                echo "a missing destination is a finding, not an abort" > $out
+              '';
+
           # 3b. The cadence claim from the module header, EXECUTED rather than
           #     grepped: a weekend evaluation compares against the last expected
           #     WEEKDAY run and never invents a deadline on a day the job does

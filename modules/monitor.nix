@@ -553,7 +553,12 @@ in
         ${lib.concatStringsSep "\n" (
           lib.mapAttrsToList (name: t: ''
             # ── ${name} (${t.kind}) ──────────────────────────────────────────
+            # Each row is evaluated in its own subshell WITH errexit, and an abort of that subshell is caught and published as a failure
+            # of THAT row: the unit script runs under `set -e` (NixOS default), where one unguarded failing command used to end the whole
+            # monitor silently (exit 1, nothing logged) and stop every row after it. 2026-10-28.
+            set +e
             (
+              set -e
               oldest=""; detail=""; fail=""
               ${lib.optionalString (t.kind == "btrfs-received") ''
                 for p in ${lib.escapeShellArgs t.paths}; do
@@ -646,7 +651,7 @@ in
                   # -d 1, per leaf, MIN across leaves. `-r ... | tail -1` would
                   # be a subtree MAX and can hide a dead branch behind a fresh
                   # sibling.
-                  e=$(zfs list -t snapshot -H -o creation -p -d 1 "$ds" 2>/dev/null | sort -n | tail -1)
+                  e=$(zfs list -t snapshot -H -o creation -p -d 1 "$ds" 2>/dev/null | sort -n | tail -1) || e=""
                   if [ -z "$e" ]; then fail="$fail $(basename "$ds")(none)"; continue; fi
                   if [ -z "$oldest" ] || [ "$e" -lt "$oldest" ]; then oldest="$e"; fi
                 done
@@ -756,7 +761,7 @@ in
                     [ "$is_leaf" -eq 1 ] || continue
                     zrel="''${src_ds#"$zroot"}"
                     zdst_ds="$zdst$zrel"
-                    e=$(zfs list -t snapshot -H -o creation -p -d 1 "$zdst_ds" 2>/dev/null | sort -n | tail -1)
+                    e=$(zfs list -t snapshot -H -o creation -p -d 1 "$zdst_ds" 2>/dev/null | sort -n | tail -1) || e=""
                     if [ -z "$e" ]; then fail="$fail $zdst_ds(no-snapshot)"; continue; fi
                     if [ -z "$oldest" ] || [ "$e" -lt "$oldest" ]; then oldest="$e"; fi
                   done
@@ -803,6 +808,12 @@ in
                 }
               fi
             )
+            nbm_rc=$?
+            set -e
+            if [ "$nbm_rc" -ne 0 ]; then
+              echo "nixbackup-monitor: ${name} evaluation aborted (exit $nbm_rc)" >&2
+              push ${lib.escapeShellArg name} false "evaluation aborted (exit $nbm_rc)"
+            fi
           '') cfg.targets
         )}
 
