@@ -448,6 +448,80 @@
                 echo "a missing destination is a finding, not an abort" > $out
               '';
 
+          # 3a3. The isolation itself, EXECUTED: the whole generated unit script, with the push and the one command that can fail replaced by
+          #      mocks, on two stampfile rows of which the FIRST aborts (an unguarded failing command under errexit). The abort must be
+          #      published for that row ("evaluation aborted"), the SECOND row must still be evaluated and published, the script must
+          #      end 0, and it must also end 0 when the push endpoint is unreachable (errexit must not reach the abort handler).
+          monitor-one-rows-abort-is-isolated =
+            let
+              mini = lib.nixosSystem {
+                inherit system;
+                modules = [
+                  self.nixosModules.monitor
+                  bareStubs
+                  {
+                    nixbackup.monitor = {
+                      enable = true;
+                      pushUrl = "https://status.invalid/api";
+                      targets = {
+                        aaa-aborts = {
+                          kind = "stampfile";
+                          maxAgeHours = 1;
+                          paths = [ "/tmp/nbm-abort" ];
+                        };
+                        bbb-fine = {
+                          kind = "stampfile";
+                          maxAgeHours = 1;
+                          paths = [ "/tmp/nbm-fine" ];
+                        };
+                      };
+                    };
+                  }
+                ];
+              };
+            in
+            pkgs.runCommand "nixbackup-check-monitor-row-isolation"
+              {
+                script = mini.config.systemd.services.nixbackup-monitor.script;
+                passAsFile = [ "script" ];
+              }
+              ''
+                # the stamp files: the first one makes the mocked tr fail
+                echo ABORT > /tmp/nbm-abort
+                date +%s > /tmp/nbm-fine
+
+                # prelude: mocks the script calls by their real names (the script puts its own tool directory first on PATH, so the
+                # calls are rewritten below instead of shadowed)
+                cat > ./prelude.sh <<'PRELUDE'
+                mockcurl() { echo "$*" >> "$PUSHLOG"; [ "$PUSH_MODE" = down ] && return 22; return 0; }
+                mocktr() { local in; in=$(cat); case "$in" in *ABORT*) return 1 ;; esac; printf '%s' "$in" | tr "$@"; }
+                PRELUDE
+                sed -e 's|curl -sf -g|mockcurl|' -e "s|tr -dc '0-9'|mocktr -dc '0-9'|" "$scriptPath" > ./body.sh
+                cat ./prelude.sh ./body.sh > ./run.sh
+
+                export PATH="${
+                  lib.makeBinPath [
+                    pkgs.coreutils
+                    pkgs.gnused
+                    pkgs.gnugrep
+                    pkgs.gawk
+                    pkgs.bash
+                  ]
+                }"
+                export PUSHLOG=$PWD/push.log PUSH_MODE=up
+                bash ./run.sh > out.txt 2> err.txt || { echo "FAIL — the script ended non-zero although a row aborted"; cat err.txt; exit 1; }
+                grep -q 'aaa-aborts.*success=false.*evaluation%20aborted' push.log || { echo "FAIL — the abort of the first row was not published"; cat push.log; exit 1; }
+                grep -q 'bbb-fine.*success=true' push.log || { echo "FAIL — the row after the aborted one was not published"; cat push.log; exit 1; }
+                echo "ok   — an aborted row is published as such and the next row still runs"
+
+                : > push.log
+                export PUSH_MODE=down
+                bash ./run.sh > out.txt 2> err.txt || { echo "FAIL — the script ended non-zero when the push endpoint is unreachable"; cat err.txt; exit 1; }
+                echo "ok   — an unreachable endpoint does not end the script"
+
+                echo "row isolation holds" > $out
+              '';
+
           # 3b. The cadence claim from the module header, EXECUTED rather than
           #     grepped: a weekend evaluation compares against the last expected
           #     WEEKDAY run and never invents a deadline on a day the job does

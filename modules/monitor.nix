@@ -812,7 +812,8 @@ in
             set -e
             if [ "$nbm_rc" -ne 0 ]; then
               echo "nixbackup-monitor: ${name} evaluation aborted (exit $nbm_rc)" >&2
-              push ${lib.escapeShellArg name} false "evaluation aborted (exit $nbm_rc)"
+              # an unreachable endpoint is a normal condition: it must not end the script under errexit either
+              push ${lib.escapeShellArg name} false "evaluation aborted (exit $nbm_rc)" || echo "nixbackup-monitor: ${name} abort could not be published" >&2
             fi
           '') cfg.targets
         )}
