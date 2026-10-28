@@ -522,6 +522,83 @@
                 echo "row isolation holds" > $out
               '';
 
+          # 3a4. The journal row judges the LAST RUN of the unit, EXECUTED: the whole generated unit script with `systemctl` and `journalctl`
+          #      mocked; an error in an OLDER invocation followed by a clean LATEST one is green, an error in the latest invocation is red,
+          #      and a unit without any invocation falls back to the cadence window.
+          monitor-journal-row-judges-the-last-run =
+            let
+              mini = lib.nixosSystem {
+                inherit system;
+                modules = [
+                  self.nixosModules.monitor
+                  bareStubs
+                  {
+                    nixbackup.monitor = {
+                      enable = true;
+                      pushUrl = "https://status.invalid/api";
+                      journalChecks.jrow = {
+                        unit = "fake.service";
+                        patterns = [ "cannot send" ];
+                        since = {
+                          weekdays = [ "Mon" "Tue" "Wed" "Thu" "Fri" "Sat" "Sun" ];
+                          atHour = 1;
+                          atMinute = 0;
+                          slackHours = 7;
+                        };
+                      };
+                    };
+                  }
+                ];
+              };
+            in
+            pkgs.runCommand "nixbackup-check-monitor-journal-last-run"
+              {
+                script = mini.config.systemd.services.nixbackup-monitor.script;
+                passAsFile = [ "script" ];
+              }
+              ''
+                cat > ./prelude.sh <<'PRELUDE'
+                mockcurl() { echo "$*" >> "$PUSHLOG"; return 0; }
+                mocksystemctl() { [ -n "$INV_LATEST" ] && echo "$INV_LATEST"; return 0; }
+                mockjournalctl() {
+                  case "$*" in
+                    *_SYSTEMD_INVOCATION_ID=OLD*) echo "Oct 28 03:11:11 srv fake[1]: cannot send solid/x" ;;
+                    *_SYSTEMD_INVOCATION_ID=NEW*) echo "Oct 28 04:37:00 srv fake[2]: done with backupset solid/x" ;;
+                    *_SYSTEMD_INVOCATION_ID=BAD*) echo "Oct 28 04:37:00 srv fake[2]: cannot send solid/y" ;;
+                    *--since*) echo "Oct 28 03:11:11 srv fake[1]: cannot send solid/window" ;;
+                  esac
+                }
+                PRELUDE
+                sed -e 's|curl -sf -g|mockcurl|' -e 's|systemctl show|mocksystemctl show|' -e 's|journalctl -u|mockjournalctl -u|' "$scriptPath" > ./body.sh
+                cat ./prelude.sh ./body.sh > ./run.sh
+                export PATH="${
+                  lib.makeBinPath [
+                    pkgs.coreutils
+                    pkgs.gnused
+                    pkgs.gnugrep
+                    pkgs.gawk
+                    pkgs.bash
+                  ]
+                }"
+                export PUSHLOG=$PWD/push.log
+
+                run() { : > push.log; INV_LATEST="$1" bash ./run.sh > out.txt 2> err.txt || { echo "FAIL — script rc != 0"; cat err.txt; exit 1; }; }
+
+                run NEW   # the older invocation (OLD) had an error, the latest is clean
+                grep -q 'jrow.*success=true' push.log || { echo "FAIL — a clean latest run must be green"; cat push.log; exit 1; }
+                echo "ok   — an error in an older run, then a clean latest run: green"
+
+                run BAD   # the latest invocation has the error
+                grep -q 'jrow.*success=false.*cannot%20send' push.log || { echo "FAIL — an error in the latest run must be red"; cat push.log; exit 1; }
+                echo "ok   — an error in the latest run: red"
+
+                run ""    # no invocation known: the cadence window
+                grep -q 'jrow.*success=false.*cannot%20send' push.log || { echo "FAIL — without an invocation the window fallback must apply"; cat push.log; exit 1; }
+                echo "ok   — no invocation: the cadence window is used"
+
+                echo "the journal row judges the last run" > $out
+              '';
+
           # 3b. The cadence claim from the module header, EXECUTED rather than
           #     grepped: a weekend evaluation compares against the last expected
           #     WEEKDAY run and never invents a deadline on a day the job does

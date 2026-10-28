@@ -986,8 +986,18 @@ in
               # never cuts a producer off, so every match is captured ONCE and
               # "the first line" is taken via pure bash string manipulation --
               # no subprocess, no pipe, no signal.
-              jc_since=$(expected_run_epoch ${cadenceArgs jc.since})
-              jc_matches=$(journalctl -u ${lib.escapeShellArg jc.unit} --since "@$jc_since" --no-pager 2>/dev/null \
+              # The window is the LAST RUN of the unit (its latest invocation, scheduled or manual), not the last scheduled time: a clean
+              # run after a failed one is the current truth, and the row must not stay red for a day on a condition that a later run
+              # already resolved; an error in the latest run is red. Only a unit that has no invocation yet (never ran since boot of the
+              # journal) falls back to the cadence window.
+              jc_inv=$(systemctl show -p InvocationID --value ${lib.escapeShellArg jc.unit} 2>/dev/null || true)
+              if [ -n "$jc_inv" ]; then
+                jc_src() { journalctl -u ${lib.escapeShellArg jc.unit} "_SYSTEMD_INVOCATION_ID=$jc_inv" --no-pager 2>/dev/null; }
+              else
+                jc_since=$(expected_run_epoch ${cadenceArgs jc.since})
+                jc_src() { journalctl -u ${lib.escapeShellArg jc.unit} --since "@$jc_since" --no-pager 2>/dev/null; }
+              fi
+              jc_matches=$(jc_src \
                 | jc_filter \
                 | grep -E ${lib.escapeShellArg (lib.concatStringsSep "|" jc.patterns)} || true)
               if [ -n "$jc_matches" ]; then
