@@ -559,17 +559,24 @@
               ''
                 cat > ./prelude.sh <<'PRELUDE'
                 mockcurl() { echo "$*" >> "$PUSHLOG"; return 0; }
-                mocksystemctl() { [ -n "$INV_LATEST" ] && echo "$INV_LATEST"; return 0; }
+                mocksystemctl() {
+                  case "$*" in
+                    *InvocationID*) [ -n "$INV_LATEST" ] && echo "$INV_LATEST" ;;
+                    *ActiveState*) echo "''${UNIT_STATE:-inactive}" ;;
+                  esac
+                  return 0
+                }
                 mockjournalctl() {
                   case "$*" in
                     *_SYSTEMD_INVOCATION_ID=OLD*) echo "Oct 28 03:11:11 srv fake[1]: cannot send solid/x" ;;
                     *_SYSTEMD_INVOCATION_ID=NEW*) echo "Oct 28 04:37:00 srv fake[2]: done with backupset solid/x" ;;
                     *_SYSTEMD_INVOCATION_ID=BAD*) echo "Oct 28 04:37:00 srv fake[2]: cannot send solid/y" ;;
+                    *_SYSTEMD_INVOCATION_ID=KILLED*) echo "Oct 28 04:39:00 srv fake[3]: working" ; echo "Oct 28 04:40:00 srv systemd[1]: fake.service: Failed to start: cannot send (timeout)" ;;
                     *--since*) echo "Oct 28 03:11:11 srv fake[1]: cannot send solid/window" ;;
                   esac
                 }
                 PRELUDE
-                sed -e 's|curl -sf -g|mockcurl|' -e 's|systemctl show|mocksystemctl show|' -e 's|journalctl -u|mockjournalctl -u|' "$scriptPath" > ./body.sh
+                sed -e 's|curl -sf -g|mockcurl|' -e 's|systemctl show|mocksystemctl show|' -e 's|journalctl -u|mockjournalctl -u|' -e 's|journalctl --no-pager|mockjournalctl --no-pager|' "$scriptPath" > ./body.sh
                 cat ./prelude.sh ./body.sh > ./run.sh
                 export PATH="${
                   lib.makeBinPath [
@@ -591,6 +598,18 @@
                 run BAD   # the latest invocation has the error
                 grep -q 'jrow.*success=false.*cannot%20send' push.log || { echo "FAIL — an error in the latest run must be red"; cat push.log; exit 1; }
                 echo "ok   — an error in the latest run: red"
+
+                # lines about the unit written by PID 1 carry only INVOCATION_ID: the mock returns them for the OR query as well
+                run KILLED
+                grep -q 'jrow.*success=false' push.log || { echo "FAIL — an error line of the latest run must be red"; cat push.log; exit 1; }
+                echo "ok   — a killed run (PID 1 lines) is red"
+
+                # a run still in progress: clean so far publishes nothing; errors so far are red
+                : > push.log; UNIT_STATE=activating INV_LATEST=NEW bash ./run.sh > out.txt 2> err.txt || { echo "FAIL — rc"; exit 1; }
+                if grep -q 'jrow' push.log; then echo "FAIL — a clean partial log of a running unit must not publish"; cat push.log; exit 1; fi
+                : > push.log; UNIT_STATE=activating INV_LATEST=BAD bash ./run.sh > out.txt 2> err.txt || { echo "FAIL — rc"; exit 1; }
+                grep -q 'jrow.*success=false' push.log || { echo "FAIL — errors so far of a running unit must be red"; cat push.log; exit 1; }
+                echo "ok   — a running unit: clean so far publishes nothing, errors are red"
 
                 run ""    # no invocation known: the cadence window
                 grep -q 'jrow.*success=false.*cannot%20send' push.log || { echo "FAIL — without an invocation the window fallback must apply"; cat push.log; exit 1; }

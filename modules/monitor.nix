@@ -990,9 +990,14 @@ in
               # run after a failed one is the current truth, and the row must not stay red for a day on a condition that a later run
               # already resolved; an error in the latest run is red. Only a unit that has no invocation yet (never ran since boot of the
               # journal) falls back to the cadence window.
+              # Both journald fields of an invocation, ORed: the unit's own processes carry _SYSTEMD_INVOCATION_ID, but the lines PID 1
+              # writes ABOUT the unit ("Failed with result 'timeout'", "Failed to start ...") carry INVOCATION_ID only, and a run killed by
+              # its start timeout must not look clean. A run still in progress (a oneshot is `activating`) is judged on what it logged so
+              # far: errors are red at once, a clean partial log publishes NOTHING this cycle (the previous state stands).
               jc_inv=$(systemctl show -p InvocationID --value ${lib.escapeShellArg jc.unit} 2>/dev/null || true)
+              jc_state=$(systemctl show -p ActiveState --value ${lib.escapeShellArg jc.unit} 2>/dev/null || true)
               if [ -n "$jc_inv" ]; then
-                jc_src() { journalctl -u ${lib.escapeShellArg jc.unit} "_SYSTEMD_INVOCATION_ID=$jc_inv" --no-pager 2>/dev/null; }
+                jc_src() { journalctl --no-pager "_SYSTEMD_INVOCATION_ID=$jc_inv" + "INVOCATION_ID=$jc_inv" 2>/dev/null; }
               else
                 jc_since=$(expected_run_epoch ${cadenceArgs jc.since})
                 jc_src() { journalctl -u ${lib.escapeShellArg jc.unit} --since "@$jc_since" --no-pager 2>/dev/null; }
@@ -1003,6 +1008,8 @@ in
               if [ -n "$jc_matches" ]; then
                 jc_detail="''${jc_matches%%$'\n'*}"
                 push ${lib.escapeShellArg name} false "$jc_detail"
+              elif [ "$jc_state" = activating ]; then
+                : # still running and clean so far: keep the previous published state
               else
                 push ${lib.escapeShellArg name} true ""
               fi
