@@ -98,6 +98,21 @@ in
       '';
     };
 
+    declaredDestinations = lib.mkOption {
+      type = lib.types.attrsOf lib.types.str;
+      default = { };
+      example = { "tank/apps/db" = "tank/backups/streams/zfs/web1/apps/db"; };
+      description = ''
+        The DECLARED destination of each plan root (source dataset -> destination dataset), from the
+        configuration that also writes the plans (lib.tree.mirror derives them). An entry wins over the
+        stored `destinationProperty`: the replication tool rewrites that property only when its own
+        plan sync runs, and a bootstrap that runs first would seed a full copy at the OLD path of a mirror
+        that was just moved (`zfs rename`, snapshots kept). A root listed here is also seeded when its
+        `enabledProperty` is not stored yet (a plan added in the same deploy). Empty: the stored property
+        is the only source, as before.
+      '';
+    };
+
     excludePatterns = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
@@ -160,6 +175,12 @@ in
         }
 
         mapfile -t ROOTS < <(zfs get -s local -Ho name,value ${lib.escapeShellArg cfg.enabledProperty} -r ${lib.escapeShellArg cfg.sourcePool} 2>/dev/null | awk '$2=="on"{print $1}')
+        # The declared destinations (declaredDestinations): they win over the stored property, and a declared root is seeded even
+        # before its plan properties are stored.
+        declare -A DECLARED=(${lib.concatStringsSep " " (lib.mapAttrsToList (src: dst: "[${lib.escapeShellArg src}]=${lib.escapeShellArg dst}") cfg.declaredDestinations)})
+        for root in "''${!DECLARED[@]}"; do
+          printf '%s\n' "''${ROOTS[@]:-}" | grep -qxF -- "$root" || ROOTS+=("$root")
+        done
 
         if [ "''${#ROOTS[@]}" -eq 0 ]; then
           echo "nixbackup-autobootstrap: no plan roots found via ${cfg.enabledProperty}=on under ${cfg.sourcePool} -- nothing to do"
@@ -174,7 +195,8 @@ in
           [ -z "$root" ] && continue
           is_excluded "$root" && continue
 
-          dst=$(zfs get -Ho value ${lib.escapeShellArg cfg.destinationProperty} "$root" 2>/dev/null)
+          dst=''${DECLARED[$root]:-}
+          [ -n "$dst" ] || dst=$(zfs get -Ho value ${lib.escapeShellArg cfg.destinationProperty} "$root" 2>/dev/null)
           if [ -z "$dst" ] || [ "$dst" = "-" ]; then
             echo "nixbackup-autobootstrap: WARN $root has no ${cfg.destinationProperty} property -- skipped" >&2
             continue

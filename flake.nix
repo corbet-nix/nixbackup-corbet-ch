@@ -71,7 +71,11 @@
         snapperBackup = ./modules/snapper-backup.nix;
       };
 
-      lib = { };
+      # lib.tree: the backup-tree rule (mechanism first, machine second, the source's own path below): `mirror` and `copy` derive a
+      # destination, `violations` checks a dataset catalog against the rule. Plain builtins; see lib/tree.nix.
+      lib = {
+        tree = import ./lib/tree.nix;
+      };
 
       # The word "tested" in the description above is earned here. Two of these
       # do more than evaluate: they assert the specific behaviours whose absence
@@ -162,6 +166,42 @@
           #    keeping it makes this BUILD an entire NixOS system rather than
           #    evaluate one — minutes and a multi-gigabyte download versus
           #    seconds.
+          # lib.tree: the derived destinations and every kind of violation, evaluated (a wrong answer fails the evaluation).
+          tree-rule =
+            let
+              t = self.lib.tree;
+              v = t.violations {
+                root = "tank/backups";
+                machines = [ "web1" ];
+                mechanisms = {
+                  "streams/zfs" = { readonly = true; machines = true; };
+                  "s3" = { };
+                };
+                datasets = {
+                  "tank/backups" = { };
+                  "tank/backups/streams" = { };
+                  "tank/backups/streams/zfs" = { properties.readonly = "on"; };
+                  "tank/backups/streams/zfs/web1" = { };
+                  "tank/backups/streams/zfs/web1/apps/db" = { };
+                  "tank/backups/streams/zfs/web1/apps/versions" = { properties.readonly = "off"; };
+                  "tank/backups/streams/zfs/web2/apps/db" = { };
+                  "tank/backups/apps" = { };
+                  "tank/backups/s3/bucket" = { };
+                  "tank/apps" = { };
+                };
+              };
+              expected = [
+                "tank/backups/apps: under no mechanism root of tank/backups (s3, streams/zfs)"
+                "tank/backups/streams/zfs/web1/apps/versions: declares readonly = \"off\" below the receive-only root tank/backups/streams/zfs"
+                "tank/backups/streams/zfs/web2/apps/db: web2 is no known machine (web1)"
+              ];
+            in
+            assert t.mirror { root = "tank/backups"; machine = "web1"; dataset = "tank/apps/db"; } == "tank/backups/streams/zfs/web1/apps/db";
+            assert t.copy { root = "tank/backups"; machine = "mail1"; path = "apps/data/export"; } == "tank/backups/files/mail1/apps/data/export";
+            assert !(builtins.tryEval (t.masterPath "tank")).success;
+            assert lib.assertMsg (v == expected) "lib.tree.violations: got ${builtins.toJSON v}";
+            pkgs.writeText "nixbackup-tree-rule" "ok";
+
           modules-evaluate = pkgs.writeText "nixbackup-host-drvpath" (
             builtins.unsafeDiscardStringContext host.config.system.build.toplevel.drvPath
           );
