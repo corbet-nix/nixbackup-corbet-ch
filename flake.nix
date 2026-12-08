@@ -60,6 +60,10 @@
         # receives the delta home. A remote holding zero inbound-writing
         # credentials, the opposite trust shape from btrbkPush.
         btrbkPull = ./modules/btrbk-pull.nix;
+
+        # nixbackup.filesPull: copy a short list of FILES from a remote host home on a schedule, verified by sha256 against the
+        # remote before anything replaces the destination -- the small state of a box with no snapshot-capable file system.
+        filesPull = ./modules/files-pull.nix;
       };
 
       # A seventh module, system-manager only (see its own header for why no
@@ -201,6 +205,36 @@
             assert !(builtins.tryEval (t.masterPath "tank")).success;
             assert lib.assertMsg (v == expected) "lib.tree.violations: got ${builtins.toJSON v}";
             pkgs.writeText "nixbackup-tree-rule" "ok";
+
+          # filesPull: the pull refuses to replace anything it has not proven equal to the remote, and it fails loud.
+          files-pull-verifies =
+            let
+              h = lib.nixosSystem {
+                inherit system;
+                modules = [
+                  self.nixosModules.filesPull
+                  bareStubs
+                  {
+                    nixbackup.filesPull.jobs.box = {
+                      remote = "root@box.example";
+                      root = "/data";
+                      paths = [ "system/conf/ssh/ssh_host_ed25519_key" "apps/data/ledger/ledger.jsonl" ];
+                      destination = "/tank/backups/files/box";
+                    };
+                  }
+                ];
+              };
+              svc = h.config.systemd.services.nixbackup-files-pull-box;
+              script = svc.serviceConfig.ExecStart.text; # the script text (writeTextFile keeps it): no import from derivation
+            in
+            assert lib.assertMsg (h.config.systemd.timers ? nixbackup-files-pull-box) "filesPull: no timer for the job";
+            assert lib.assertMsg (lib.hasInfix "sha256sum" script && lib.hasInfix "cmp -s" script) "filesPull: the script must compare the remote's sha256 with the copy";
+            assert lib.assertMsg (lib.hasInfix "StrictHostKeyChecking=yes" script) "filesPull: the host key must be pinned, never learned";
+            assert lib.assertMsg (lib.hasInfix "set -euo pipefail" script) "filesPull: a failed step must fail the unit";
+            assert lib.assertMsg (buildFailsWith self.nixosModules.filesPull {
+              nixbackup.filesPull.jobs.bad = { remote = "r"; root = "/"; paths = [ "../etc/shadow" ]; destination = "/x"; };
+            }) "filesPull: a path with .. must be refused";
+            pkgs.writeText "nixbackup-files-pull-verifies" "ok";
 
           modules-evaluate = pkgs.writeText "nixbackup-host-drvpath" (
             builtins.unsafeDiscardStringContext host.config.system.build.toplevel.drvPath
