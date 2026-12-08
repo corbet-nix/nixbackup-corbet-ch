@@ -64,6 +64,14 @@
         # nixbackup.filesPull: copy a short list of FILES from a remote host home on a schedule, verified by sha256 against the
         # remote before anything replaces the destination -- the small state of a box with no snapshot-capable file system.
         filesPull = ./modules/files-pull.nix;
+
+        # nixbackup.appReceiver: the RECEIVER of lib.appBackups (per-app backups at the level the app thinks in): the copies'
+        # datasets, the forced-command doors of the senders, and the idle-priority verification started by each arrival.
+        appReceiver = ./modules/app-receiver.nix;
+
+        # nixbackup.zvolPush: the SENDER of lib.appBackups' streams: a mounted zvol, frozen for its snapshot, sent as an increment
+        # (one znapzend round per night, only on the node that has it mounted).
+        zvolPush = ./modules/zvol-push.nix;
       };
 
       # A seventh module, system-manager only (see its own header for why no
@@ -79,6 +87,11 @@
       # destination, `violations` checks a dataset catalog against the rule. Plain builtins; see lib/tree.nix.
       lib = {
         tree = import ./lib/tree.nix;
+        # Per-app backups from ONE declared list (lib/app-backups.nix): the Kubernetes objects of the senders and the receiver, the
+        # secrets-sync entries, the receiver's and the senders' module values, a generated table. `appBackups { inherit lib; } { apps; site; }`.
+        appBackups = import ./lib/app-backups.nix;
+        # The image of the files pushes (rsync, ssh, sqlite3): `appBackupImage { inherit pkgs; }` -> a dockerTools image (imageTag = its content hash).
+        appBackupImage = import ./pkgs/app-backup-image.nix;
       };
 
       # The word "tested" in the description above is earned here. Two of these
@@ -289,6 +302,49 @@
           #    set LOCALLY, because a local property beats one carried in by a
           #    received stream; dropping `-s local` would look identical in review
           #    and quietly stop working.
+          # The stream receiver's forced command (scripts/app-backups/recv-zfs.py), EXECUTED against a stand-in `zfs`: what znapzend
+          # asks inside the sender's own subtree runs (and a receive is never mounted, and is stamped), everything else is refused.
+          appbackups-zfs-door-stays-in-its-subtree =
+            pkgs.runCommand "nixbackup-check-appbackups-zfs-door" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+              mkdir arrived bin
+              printf '#!/bin/sh\necho "$@" >> calls\n' > bin/zfs && chmod +x bin/zfs
+              export ZFS=$PWD/bin/zfs
+              p=tank/backups/streams/node-a/drbd
+              run() { SSH_ORIGINAL_COMMAND="$1" python3 -I ${./scripts/app-backups/recv-zfs.py} node-a "$p" "$PWD/arrived" 2>/dev/null; }
+              ok() { run "$1" || { echo "FAIL — refused: $1" >&2; exit 1; }; echo "ok   — runs: $1"; }
+              no() { if run "$1"; then echo "FAIL — ran: $1" >&2; exit 1; fi; echo "ok   — refused: $1"; }
+              ok "zfs list -H -o name -t filesystem,volume tank"
+              ok "zfs list -H -o name -t snapshot -s creation -d 1 $p/forgejo"
+              ok "zfs recv -F $p/forgejo"
+              ok "zfs destroy '$p/forgejo@2026-01-01-020000,2026-01-02-020000'"
+              no "zfs recv -u -F tank/backups/streams/node-b/drbd/forgejo"
+              no "zfs destroy $p/forgejo"
+              no "zfs rename $p/forgejo $p/other"
+              no "zfs list tank/backups"
+              no "zfs list $p/x; rm -rf /"
+              no "sh -c id"
+              grep -q -- "^recv -u -F $p/forgejo$" calls || { echo "FAIL — a receive was not made unmounted" >&2; exit 1; }
+              [ -e "arrived/stream-forgejo@node-a" ] || { echo "FAIL — a receive was not stamped" >&2; exit 1; }
+              echo "all assertions held" > $out
+            '';
+
+          # lib.appBackups on a small list with one app of each kind: the generated objects carry what the scripts rely on.
+          appbackups-lib-generates =
+            let
+              g = self.lib.appBackups { inherit lib; } (import ./examples/app-backups.nix);
+              cj = lib.findFirst (o: o.kind == "CronJob") null g.source.files.notes;
+              plan = builtins.fromJSON (lib.findFirst (o: o.kind == "ConfigMap") null g.source.files.notes).data."plan.json";
+              filters = (builtins.head plan.sources).filters;
+            in
+            assert lib.assertMsg (cj != null && cj.spec.jobTemplate.spec.template.spec.securityContext.runAsUser == 3000) "the push runs as the app's uid";
+            assert lib.assertMsg (lib.elem "- /notes.db-wal" filters) "a live database file is excluded from the tree copy";
+            assert lib.assertMsg (lib.elem "+ /pages/" filters && lib.last filters == "- *") "an include brings its directory and closes with - *";
+            assert lib.assertMsg (lib.any (o: o.kind == "CronJob" && o.metadata.name == "fra-pull-photos") g.receiver.objects) "a live bucket gets its pull";
+            assert lib.assertMsg (g.host.streams == [ "notes-db" ]) "a live stream reaches the receiver's view";
+            assert lib.assertMsg (builtins.length g.secretsSync == 3) "push key, gateway readers and receiver reader are synced";
+            assert lib.assertMsg (!(g.source.files ? declared-app)) "a declared app generates nothing";
+            pkgs.writeText "nixbackup-check-appbackups-lib" "all assertions held\n";
+
           destinations-enforce-invariants = assertScript "destinations" units.nixbackup-destinations.script [
             {
               name = "pins canmount=noauto";

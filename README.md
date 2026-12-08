@@ -100,6 +100,26 @@ rather than from a log line that says "success."
   Direction matters: the remote never pushes, so a compromised remote can at
   most be READ from, never write into the trusted side.
 
+### Per-app backups: back up at the level the app thinks in
+
+- **`lib.appBackups`** — ONE declared list of apps in, everything else out: the Kubernetes objects at the
+  sending cluster and at the receiver, the entries of a secrets sync, the values of the two modules below and
+  a generated table. An app's data is copied in the form the app itself uses, so a restore never depends on the
+  storage layer the app runs on: **S3 objects** stay objects (the receiver PULLS them through the S3 gateway with
+  a read-only user per bucket, `rclone sync`, only what changed), **files** stay files (a Job mounts the app's
+  volumes exactly as the app sees them, copies its SQLite databases with `.backup` first, and pushes with rsync
+  over ssh to a forced command, `rrsync -wo`), **block devices** stay ZFS streams (`zvolPush`). The history is
+  the receiver's ZFS snapshots, never dated copies.
+- **`appReceiver.nix`** (`nixbackup.appReceiver`) — the receiver: one dataset per bucket and per files app, each
+  with a marker its writers check (an unmounted dataset is never written through its mountpoint), the
+  forced-command doors of the senders (files keys: rrsync on their own directory; sender nodes: an allowlist of
+  `zfs` commands on their own subtree, under a ZFS delegation), and a verification at idle CPU and IO priority,
+  started by each arrival (a path unit, never a timer), whose verdicts are `stampfile` targets of `monitor`.
+  Stream destinations are parents for `destinations` (read-only, unmounted; received zvols are `volmode=none`).
+- **`zvolPush.nix`** (`nixbackup.zvolPush`) — the sender of a block device: on the node that has its
+  filesystem mounted only, one znapzend round per night with `fsfreeze` around the snapshot, raw increments to
+  the node's own subtree on the receiver.
+
 ### Deliberately out of scope
 
 **Which datasets to back up, and how often.** This repo has no opinion on
@@ -111,8 +131,10 @@ values reach the generated config unchanged rather than being silently
 replaced by a default this repo picked for you.
 
 **Reimplementing an existing, mature replication daemon.** `nixbackup` does
-not run or configure `znapzend`, `syncoid`, or anything else that already
-schedules and executes **ZFS** `send`/`receive` on your behalf — it assumes
+not reimplement `znapzend`, `syncoid`, or anything else that already
+schedules and executes **ZFS** `send`/`receive` on your behalf (`zvolPush` only
+declares one znapzend plan and asks znapzend for one round, on the one node where
+a freeze means something) — it assumes
 one of those (or an equivalent you wrote yourself) already exists, stamps the
 ZFS user-properties `destinations.nix`/`autobootstrap.nix` read, and does the
 routine incremental work. Those two modules, plus `monitor.nix`, cover the
@@ -177,6 +199,7 @@ that.
 - [x] `nixosModules.btrbkPush` (`modules/btrbk-push.nix`)
 - [x] `nixosModules.localSnapshots` (`modules/local-snapshots.nix`)
 - [x] `nixosModules.btrbkPull` (`modules/btrbk-pull.nix`)
+- [x] `nixosModules.appReceiver` (`modules/app-receiver.nix`), `nixosModules.zvolPush` (`modules/zvol-push.nix`), `lib.appBackups` (`lib/app-backups.nix`): evaluated and checked (`appbackups-zfs-door-stays-in-its-subtree` executes the stream door, `appbackups-lib-generates`); not yet run against a real receiver
 
 ## Usage
 

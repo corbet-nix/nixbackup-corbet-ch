@@ -137,6 +137,20 @@ in
         enforce_one() {
           local ds="$1"
 
+          # A received zvol (the stream of a block device) has no canmount and never mounts: readonly=on, set locally, is its whole
+          # invariant. Without this branch one received volume below a destination failed the unit on every run.
+          if [ "$(zfs get -H -o value type "$ds" 2>/dev/null)" = "volume" ]; then
+            if [ "$(zfs get -H -o value -s local readonly "$ds" 2>/dev/null)" != "on" ]; then
+              if zfs set readonly=on "$ds"; then
+                echo "nixbackup-destinations: set readonly=on on $ds"
+              else
+                echo "nixbackup-destinations: FAILED to set readonly=on on $ds" >&2
+                fail=1
+              fi
+            fi
+            return
+          fi
+
           # canmount: set LOCALLY so it beats anything a received stream
           # (or anything else) might otherwise leave in place. `zfs get -s
           # local` reports the CURRENT scope, not just the current value --
@@ -180,7 +194,7 @@ in
             while IFS= read -r child; do
               [ -z "$child" ] && continue
               enforce_one "$child"
-            done < <(zfs list -H -o name -r ${lib.escapeShellArg ds} 2>/dev/null | tail -n +2)
+            done < <(zfs list -H -o name -t filesystem,volume -r ${lib.escapeShellArg ds} 2>/dev/null | tail -n +2)
           ''}
         '') cfg.datasets}
 

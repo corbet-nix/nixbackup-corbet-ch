@@ -6,7 +6,11 @@
 # placeholders. It exists so the modules can be type-checked and so the units
 # they generate can be asserted against — nothing here touches a real disk, and
 # no pool, host or endpoint from any real system appears.
-{ ... }:
+{ lib, ... }:
+let
+  # the per-app backups of ../app-backups.nix (lib.appBackups): this placeholder host plays both the receiver and a sender
+  appBackups = import ../../lib/app-backups.nix { inherit lib; } (import ../app-backups.nix);
+in
 {
   # Enforce the receive-destination invariants. See studies/phantom-write-footgun.md
   # for why an unmounted destination is not a preference but a requirement.
@@ -176,4 +180,39 @@
 
   networking.hostName = "example-node";
   system.stateVersion = "25.05";
+
+  # The receiver of the per-app backups: the copies' datasets, the senders' forced-command doors, idle-priority verification.
+  nixbackup.appReceiver = {
+    enable = true;
+    buckets = appBackups.host.buckets;
+    files = {
+      apps = appBackups.host.files;
+      keys.notes = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleExampleEx";
+      from = [ "192.0.2.21" ];
+    };
+    streams = {
+      resources = appBackups.host.streams;
+      prefixes = appBackups.host.streamPrefixes;
+      senders = {
+        node-a = { address = "192.0.2.21"; key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleExampleEx"; };
+        node-b = { address = "192.0.2.22"; key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleExampleEx"; };
+      };
+    };
+    verifyItems = appBackups.verifyItems;
+  };
+
+  # A sender of the streams case: the zvol of notes-db, frozen for its snapshot, sent to the receiver above.
+  nixbackup.zvolPush = {
+    enable = true;
+    streams.notes-db = { dataset = "example-hot/drbd/notes-db"; mountpoint = "/srv/notes-db"; };
+    hostAlias = "receiver-streams";
+    hostName = "192.0.2.10";
+    user = "zvol-stream";
+    identityFile = "/etc/ssh/ssh_host_ed25519_key";
+    knownHosts = "192.0.2.10 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleExampleEx";
+    destinationRoot = "tank/backups/streams/zfs/node-a/drbd";
+    sourcePlan = "1weeks=>1days";
+    destinationPlan = "30days=>1days,1years=>1months";
+    onCalendar = "*-*-* 02:00:00";
+  };
 }
