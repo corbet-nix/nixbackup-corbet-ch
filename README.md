@@ -405,6 +405,33 @@ nixbackup.btrbkPull = {
 };
 ```
 
+### mailExport: a portable copy of a mail server
+
+`nixbackup.mailExport` mirrors every mailbox into Maildir (mbsync) and every
+calendar and address book into `.ics` / `.vcf` files (vdirsyncer), so the data
+can be opened with any mail program or imported into any calendar without the
+server. A daily job pulls only what changed (IMAP UID state, DAV etags) into
+`current/`; once a month a second job downloads everything again into a new,
+independent `full/<YYYY-MM>/` directory. History is the job of the ZFS
+snapshots of the dataset behind `rootDir`; the module never deletes upstream
+deletions from `current/` and prunes full copies only when `fullKeep` is set.
+One export identity (`loginTemplate = "@ACCOUNT@%exporter"` on a server with an
+impersonation permission) or one password per account is supported. Success is
+two stamp files (`state/stamp-daily`, `state/stamp-full`) for
+`nixbackup.monitor` targets of kind `stampfile`.
+
+```nix
+nixbackup.mailExport = {
+  enable = true;
+  rootDir = "/mnt/files-backup/mail";
+  imap.host = "imap.example.org";
+  dav.baseUrl = "https://mail.example.org/dav/";
+  loginTemplate = "@ACCOUNT@%exporter";
+  passwordFile = "/run/secrets/mail-export-password";
+  accounts = { alice = { }; team.dav = false; };
+};
+```
+
 ## Full example
 
 See [`examples/configuration.nix`](examples/configuration.nix) for a

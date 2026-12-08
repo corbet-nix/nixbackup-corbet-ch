@@ -72,6 +72,12 @@
         # nixbackup.zvolPush: the SENDER of lib.appBackups' streams: a mounted zvol, frozen for its snapshot, sent as an increment
         # (one znapzend round per night, only on the node that has it mounted).
         zvolPush = ./modules/zvol-push.nix;
+
+        # nixbackup.mailExport: a portable export of a mail server (IMAP to
+        # Maildir with mbsync, CalDAV/CardDAV to .ics/.vcf with vdirsyncer):
+        # daily changes plus one independent full copy per month, proven by
+        # stamp files for nixbackup.monitor.
+        mailExport = ./modules/mail-export.nix;
       };
 
       # A seventh module, system-manager only (see its own header for why no

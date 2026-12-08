@@ -165,6 +165,19 @@ in
     };
   };
 
+  nixbackup.mailExport = {
+    enable = true;
+    rootDir = "/mnt/files-backup/mail";
+    imap.host = "imap.example.org";
+    dav.baseUrl = "https://mail.example.org/dav/";
+    loginTemplate = "@ACCOUNT@%mailexport";
+    passwordFile = "/run/secrets/mail-export-password";
+    accounts = {
+      alice = { };
+      team = { dav = false; };
+    };
+  };
+
   # ── Stubs NixOS demands of any bootable system ───────────────────────────
   # tmpfs on / could never boot a real machine, which is the point: this config
   # exists to type-check modules, not to describe hardware.
