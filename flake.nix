@@ -328,6 +328,23 @@
               echo "all assertions held" > $out
             '';
 
+          # The receiver's verification (scripts/app-backups/verify.sh), EXECUTED on an S3 copy: an empty bucket (an empty listing) passes,
+          # a copy that lacks an object of the listing fails, a missing listing fails.
+          appbackups-verify-s3 =
+            pkgs.runCommand "nixbackup-check-appbackups-verify-s3" { nativeBuildInputs = [ pkgs.jq pkgs.findutils pkgs.gnused pkgs.gawk ]; } ''
+              mkdir -p state/arrived empty/.app-backup full/.app-backup none/.app-backup
+              : > empty/.app-backup/source.tsv
+              printf 'a.txt\t1\n' > full/.app-backup/source.tsv
+              printf '[{"id":"s3-empty","kind":"s3","dir":"%s/empty"},{"id":"s3-full","kind":"s3","dir":"%s/full"},{"id":"s3-none","kind":"s3","dir":"%s/none"}]' "$PWD" "$PWD" "$PWD" > items.json
+              for i in empty full none; do date +%s > state/arrived/s3-$i; done
+              bash ${./scripts/app-backups/verify.sh} items.json "$PWD/state" > log 2>&1 || true
+              cat log
+              [ -e state/verified/s3-empty ] || { echo "FAIL — an empty bucket was not verified" >&2; exit 1; }
+              [ -e state/failed/s3-full ] && [ ! -e state/verified/s3-full ] || { echo "FAIL — a copy without its object passed" >&2; exit 1; }
+              [ -e state/failed/s3-none ] || { echo "FAIL — a missing listing passed" >&2; exit 1; }
+              echo "all assertions held" > $out
+            '';
+
           # lib.appBackups on a small list with one app of each kind: the generated objects carry what the scripts rely on.
           appbackups-lib-generates =
             let

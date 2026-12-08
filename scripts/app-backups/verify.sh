@@ -21,7 +21,8 @@ fail() { date +%s >"$failed/$1"; echo "verify $1: FAILED: $2" >&2; bad=1; }
 
 verify_s3() { # id dir
   local id=$1 dir=$2 tmp
-  [ -s "$dir/.app-backup/source.tsv" ] || { fail "$id" "no source listing"; return; }
+  # an EMPTY listing is a valid one (a bucket that holds nothing yet); only a missing listing means the pull never finished
+  [ -e "$dir/.app-backup/source.tsv" ] || { fail "$id" "no source listing"; return; }
   tmp=$(mktemp -d)
   LC_ALL=C sort "$dir/.app-backup/source.tsv" >"$tmp/src"
   (cd "$dir" && find . -path ./.app-backup -prune -o -type f -printf '%P\t%s\n') | LC_ALL=C sort >"$tmp/have"
