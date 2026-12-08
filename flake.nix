@@ -341,7 +341,31 @@
             assert lib.assertMsg (lib.elem "+ /pages/" filters && lib.last filters == "- *") "an include brings its directory and closes with - *";
             assert lib.assertMsg (lib.any (o: o.kind == "CronJob" && o.metadata.name == "fra-pull-photos") g.receiver.objects) "a live bucket gets its pull";
             assert lib.assertMsg (g.host.streams == [ "notes-db" ]) "a live stream reaches the receiver's view";
-            assert lib.assertMsg (builtins.length g.secretsSync == 3) "push key, gateway readers and receiver reader are synced";
+            assert lib.assertMsg (builtins.length g.secretsSync == 4) "push key, gateway readers, the gateway bucket's and the store bucket's receiver readers are synced";
+            # a store bucket: pulled straight from the store (its endpoint, the public CA), with the bucket's own key, into the store's root;
+            # no gateway reader is made for it
+            assert lib.assertMsg (
+              let
+                cjm = lib.findFirst (o: o.kind == "CronJob" && o.metadata.name == "rented-pull-mail") null g.receiver.objects;
+                env = if cjm == null then [ ] else (builtins.head cjm.spec.jobTemplate.spec.template.spec.containers).env;
+                val = n: (lib.findFirst (e: e.name == n) { value = null; } env).value;
+              in
+              cjm != null && val "SRC_CA" == "system" && val "RCLONE_CONFIG_SRC_ENDPOINT" == "https://s3.example.net"
+              && val "RCLONE_CONFIG_SRC_REGION" == "example-1" && val "COMPARE" == "size" && val "DATASET" == "tank/backups/s3/rented/mail"
+            ) "a store bucket gets a direct pull from its store";
+            assert lib.assertMsg (lib.any (x: x.name == "rented-mail-reader" && x.source == "rented-mail.yml" && x.keys == { access_key = "access_key_id"; secret_key = "secret_access_key"; }) g.secretsSync)
+              "a store bucket's reader comes from its own key file";
+            assert lib.assertMsg (lib.all (x: !(x.keys ? mail_access_key)) g.secretsSync) "no gateway reader is made for a store bucket";
+            assert lib.assertMsg (lib.any (h: h.dataset == "tank/backups/s3/rented/mail" && h.mount == "/mnt/s3-backup/rented/mail") g.host.buckets) "the receiver makes the store bucket's dataset";
+            assert lib.assertMsg (lib.any (v: v.id == "s3-mail" && v.dir == "/mnt/s3-backup/rented/mail") g.verifyItems) "the store bucket's copy is verified like every bucket";
+            assert lib.assertMsg (
+              let
+                refused = apps: !(builtins.tryEval (builtins.deepSeq (self.lib.appBackups { inherit lib; } { inherit apps; inherit ((import ./examples/app-backups.nix)) site; }).apps true)).success;
+              in
+              refused { x = { state = "live"; buckets = [{ slot = "a"; store = "rented"; bucket = "x"; key = { file = "f"; id = "i"; secret = "s"; }; }]; }; }
+              && refused { x = { state = "live"; buckets = [{ store = "rented"; bucket = "x"; }]; }; }
+              && refused { x = { state = "live"; buckets = [{ store = "nowhere"; bucket = "x"; key = { file = "f"; id = "i"; secret = "s"; }; }]; }; }
+            ) "a bucket with both slot and store, a store bucket without its key, or an unknown store is refused";
             assert lib.assertMsg (!(g.source.files ? declared-app)) "a declared app generates nothing";
             pkgs.writeText "nixbackup-check-appbackups-lib" "all assertions held\n";
 

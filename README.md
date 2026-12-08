@@ -106,7 +106,8 @@ rather than from a log line that says "success."
   sending cluster and at the receiver, the entries of a secrets sync, the values of the two modules below and
   a generated table. An app's data is copied in the form the app itself uses, so a restore never depends on the
   storage layer the app runs on: **S3 objects** stay objects (the receiver PULLS them through the S3 gateway with
-  a read-only user per bucket, `rclone sync`, only what changed), **files** stay files (a Job mounts the app's
+  a read-only user per bucket, or straight from a plain S3 store such as a rented one with the bucket's own key,
+  landing under that store's root; `rclone sync`, only what changed), **files** stay files (a Job mounts the app's
   volumes exactly as the app sees them, copies its SQLite databases with `.backup` first, and pushes with rsync
   over ssh to a forced command, `rrsync -wo`), **block devices** stay ZFS streams (`zvolPush`). The history is
   the receiver's ZFS snapshots, never dated copies.

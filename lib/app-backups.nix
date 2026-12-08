@@ -5,7 +5,8 @@
 # on (a FUSE filesystem, an object store's chunk format, a replicated block device):
 #
 #   kind     the app thinks in     copy on the receiver                         how it gets there
-#   buckets  S3 objects            one dataset per bucket, the objects as files  the RECEIVER pulls (rclone, a read-only gateway user per bucket)
+#   buckets  S3 objects            one dataset per bucket, the objects as files  the RECEIVER pulls (rclone; a read-only gateway user per bucket,
+#                                                                                  or the bucket's own key for a bucket in a plain S3 store)
 #   volumes  files on a volume     one dataset per app, the trees as files       a Job next to the app pushes (rsync over ssh, forced command)
 #   streams  a block device        the ZFS stream of its backing zvol            the SENDER node pushes increments (znapzend, nixosModules.zvolPush)
 #
@@ -19,14 +20,20 @@
 #   state     "declared" (nothing is generated) | "keyed" (only the credentials' objects exist) | "live" (everything)
 #   uid, gid  the app's own numeric owner (volumes only: the push Job runs as the app)
 #   db, restore, note   text for the generated documentation and annotations
-#   buckets   [ { slot; bucket; include ? [ ]; exclude ? [ ]; must ? [ ]; compare ? "modtime" | "size"; seed ? { <prefix> = <local dir>; }; } ]
+#   buckets   [ { slot | store; bucket; key ? { file; id; secret; }; include ? [ ]; exclude ? [ ]; must ? [ ]; compare ? "modtime" | "size";
+#               seed ? { <prefix> = <local dir>; }; } ]
 #             must = object prefixes that must list something ("" = the bucket root); compare = "size" for buckets whose objects never
 #             change in place (content-addressed); seed = local trees that already hold the same objects (copied once, locally, before the
 #             first pull, so the first pull fetches only what they lack)
+#             slot  = the bucket is served by the slot's S3 gateway (site.source.gateway): a read-only gateway user per bucket is made there;
+#             store = the bucket lives in a plain S3 store with no gateway of ours in front (site.stores.<store>: a rented object store), read
+#                     directly with the bucket's own key: `key` names the source file and its two fields for the secrets sync (only names,
+#                     never a value). Its copy lands under the store's own root (rule B: the store is the machine level of the tree).
 #   volumes   [ { claim; slot; into; include ? [ ]; exclude ? [ ]; sqlite ? [ ]; must ? [ ]; } ]   paths relative to the claim's root
 #   streams   [ <resource> ]   the zvols the sender nodes stream (nixosModules.zvolPush runs on the node that holds the resource mounted)
 #
-# site: see the attribute accesses below; the caller's infra file documents each value.
+# site: see the attribute accesses below; the caller's infra file documents each value. site.stores (optional) = { <store> = { endpoint; region;
+#   pathStyle ? true; root; mount; }; }: plain S3 stores whose buckets are pulled directly; root/mount are the receiver's dataset and mount roots.
 { lib }:
 { apps, site }:
 let
@@ -38,7 +45,14 @@ let
     a // {
       inherit name;
       state = a.state or "declared";
-      buckets = map (b: { include = [ ]; exclude = [ ]; must = [ ]; compare = "modtime"; seed = { }; } // b) (a.buckets or [ ]);
+      buckets = map
+        (b:
+          let b' = { slot = null; store = null; key = null; include = [ ]; exclude = [ ]; must = [ ]; compare = "modtime"; seed = { }; } // b; in
+          assert lib.assertMsg ((b'.slot == null) != (b'.store == null)) "appBackups.${name}.${b'.bucket}: a bucket names exactly one of slot (a gateway) or store";
+          assert lib.assertMsg (b'.store == null || (site.stores or { }) ? ${b'.store}) "appBackups.${name}.${b'.bucket}: store ${toString b'.store} is not in site.stores";
+          assert lib.assertMsg (b'.store == null || b'.key != null) "appBackups.${name}.${b'.bucket}: a store bucket needs its key = { file; id; secret; }";
+          b')
+        (a.buckets or [ ]);
       volumes = map (v: { include = [ ]; exclude = [ ]; sqlite = [ ]; must = [ ]; } // v) (a.volumes or [ ]);
       streams = a.streams or [ ];
       db = a.db or "";
@@ -251,17 +265,28 @@ let
     ];
   keyedBuckets = bucketsOf keyed;
   liveBuckets = bucketsOf live;
+  # the buckets behind a slot gateway (their read-only users are made at the gateway) and the buckets of a plain store (read with their own key)
+  viaGateway = filter (b: b.store == null);
+  keyedGatewayBuckets = viaGateway keyedBuckets;
   slotsWith = bs: unique (map (b: b.slot) bs);
+  storeOf = b: site.stores.${b.store};
+  # where a bucket's objects come from: the endpoint, its region, path style, and whose CA signs its certificate (gateway = ours, system = public)
+  sourceOf = b:
+    if b.store == null then { endpoint = (site.source.gateway b.slot).endpoint; region = "us-east-1"; pathStyle = true; ca = "gateway"; where = "slot ${b.slot}"; }
+    else { inherit (storeOf b) endpoint region; pathStyle = (storeOf b).pathStyle or true; ca = "system"; where = "store ${b.store}"; };
+  readerKeysOf = b:
+    if b.store == null then { source = site.secrets.readers; keys = { access_key = "${b.bucket}_access_key"; secret_key = "${b.bucket}_secret_key"; }; }
+    else { source = b.key.file; keys = { access_key = b.key.id; secret_key = b.key.secret; }; };
 
   r = site.receiver;
-  pullName = b: "fra-pull-${b.bucket}";
-  readerSecretOf = b: "${r.secretPrefix}${b.bucket}-reader";
-  s3Dataset = b: "${r.s3.root}/${b.bucket}";
-  s3Mount = b: "${r.s3.mount}/${b.bucket}";
+  pullName = b: if b.store == null then "fra-pull-${b.bucket}" else "${b.store}-pull-${b.bucket}";
+  readerSecretOf = b: if b.store == null then "${r.secretPrefix}${b.bucket}-reader" else "${b.store}-${b.bucket}-reader";
+  s3Dataset = b: "${if b.store == null then r.s3.root else (storeOf b).root}/${b.bucket}";
+  s3Mount = b: "${if b.store == null then r.s3.mount else (storeOf b).mount}/${b.bucket}";
   pullFilters = b: concatStringsSep "\n" (map (p: "- ${p}") b.exclude ++ map (p: "+ ${p}") b.include ++ optional (b.include != [ ]) "- **") + "\n";
   receiverObjects =
     let
-      es = map (b: externalSecret { namespace = r.namespace; name = readerSecretOf b; data = { access_key = "${b.bucket}_access_key"; secret_key = "${b.bucket}_secret_key"; }; }) keyedBuckets;
+      es = map (b: externalSecret { namespace = r.namespace; name = readerSecretOf b; data = (readerKeysOf b).keys; }) keyedBuckets;
       cm = {
         apiVersion = "v1";
         kind = "ConfigMap";
@@ -275,7 +300,7 @@ let
           name = pullName b;
           namespace = r.namespace;
           labels = labels r.pull.name;
-          annotations."corbet.ch/what" = "Nightly pull of the S3 objects of ${b.app} (bucket ${b.bucket}, slot ${b.slot}) into ${s3Dataset b} (nixbackup lib.appBackups, buckets).";
+          annotations."corbet.ch/what" = "Nightly pull of the S3 objects of ${b.app} (bucket ${b.bucket}, ${(sourceOf b).where}) into ${s3Dataset b} (nixbackup lib.appBackups, buckets).";
         };
         spec = {
           schedule = site.schedule;
@@ -308,9 +333,10 @@ let
                     { name = "RCLONE_CONFIG"; value = "/tmp/rclone.conf"; }
                     { name = "RCLONE_CONFIG_SRC_TYPE"; value = "s3"; }
                     { name = "RCLONE_CONFIG_SRC_PROVIDER"; value = "Other"; }
-                    { name = "RCLONE_CONFIG_SRC_ENDPOINT"; value = (site.source.gateway b.slot).endpoint; }
-                    { name = "RCLONE_CONFIG_SRC_REGION"; value = "us-east-1"; }
-                    { name = "RCLONE_CONFIG_SRC_FORCE_PATH_STYLE"; value = "true"; }
+                    { name = "SRC_CA"; value = (sourceOf b).ca; }
+                    { name = "RCLONE_CONFIG_SRC_ENDPOINT"; value = (sourceOf b).endpoint; }
+                    { name = "RCLONE_CONFIG_SRC_REGION"; value = (sourceOf b).region; }
+                    { name = "RCLONE_CONFIG_SRC_FORCE_PATH_STYLE"; value = lib.boolToString (sourceOf b).pathStyle; }
                     { name = "RCLONE_CONFIG_SRC_ACCESS_KEY_ID"; valueFrom.secretKeyRef = { name = readerSecretOf b; key = "access_key"; }; }
                     { name = "RCLONE_CONFIG_SRC_SECRET_ACCESS_KEY"; valueFrom.secretKeyRef = { name = readerSecretOf b; key = "secret_key"; }; }
                   ];
@@ -347,9 +373,9 @@ let
   secretsSync =
     map (a: { cluster = site.source.cluster; namespace = a.name; name = pushSecret; source = site.secrets.push; keys = { ssh_key = a.name; }; })
       (filter (a: a.volumes != [ ]) keyed)
-    ++ map (slot: { cluster = site.source.cluster; namespace = (site.source.gateway slot).namespace; name = readersSecret; source = site.secrets.readers; keys = lib.foldl' (acc: b: acc // readerKeys b) { } (filter (b: b.slot == slot) keyedBuckets); })
-      (slotsWith keyedBuckets)
-    ++ map (b: { cluster = r.cluster; namespace = r.namespace; name = readerSecretOf b; source = site.secrets.readers; keys = { access_key = "${b.bucket}_access_key"; secret_key = "${b.bucket}_secret_key"; }; })
+    ++ map (slot: { cluster = site.source.cluster; namespace = (site.source.gateway slot).namespace; name = readersSecret; source = site.secrets.readers; keys = lib.foldl' (acc: b: acc // readerKeys b) { } (filter (b: b.slot == slot) keyedGatewayBuckets); })
+      (slotsWith keyedGatewayBuckets)
+    ++ map (b: { cluster = r.cluster; namespace = r.namespace; name = readerSecretOf b; inherit (readerKeysOf b) source keys; })
       keyedBuckets;
 
   liveFilesApps = filter (a: a.volumes != [ ]) live;
@@ -361,7 +387,7 @@ let
   cell = s: lib.replaceStrings [ "|" "\n" ] [ "/" " " ] s;
   markdown =
     let
-      row = a: "| ${a.name} | ${a.state} | ${concatStringsSep "<br>" (map (b: "s3 `${b.bucket}` (slot ${b.slot}) -> `${s3Dataset b}`") a.buckets
+      row = a: "| ${a.name} | ${a.state} | ${concatStringsSep "<br>" (map (b: "s3 `${b.bucket}` (${(sourceOf b).where}) -> `${s3Dataset b}`") a.buckets
         ++ map (v: "files `${v.claim}` -> `${r.files.root}/${a.name}/data/${v.into}`") a.volumes
         ++ map (s: "stream `${s}` -> `${r.streams.root}/<node>/${r.streams.sub}/${s}`") a.streams)} | ${cell a.db} | ${cell a.restore} |";
     in
@@ -379,7 +405,7 @@ in
   apps = all;
   source = {
     files = listToAttrs (map (a: { name = a.name; value = filesObjects a; }) (filter (a: a.volumes != [ ]) keyed));
-    readers = listToAttrs (map (slot: { name = slot; value = readersObjects slot (filter (b: b.slot == slot) keyedBuckets); }) (slotsWith keyedBuckets));
+    readers = listToAttrs (map (slot: { name = slot; value = readersObjects slot (filter (b: b.slot == slot) keyedGatewayBuckets); }) (slotsWith keyedGatewayBuckets));
   };
   receiver = { objects = receiverObjects; };
   inherit secretsSync verifyItems markdown;

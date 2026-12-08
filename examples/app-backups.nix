@@ -13,6 +13,11 @@
       state = "live";
       buckets = [{ slot = "a"; bucket = "photos"; exclude = [ "/thumbs/**" ]; must = [ "originals/" ]; }];
     };
+    # a bucket in a plain rented S3 store (no gateway of ours): read with the bucket's own key, its copy under the store's root
+    mailstore = {
+      state = "live";
+      buckets = [{ store = "rented"; bucket = "mail"; key = { file = "rented-mail.yml"; id = "access_key_id"; secret = "secret_access_key"; }; compare = "size"; must = [ "objects/" ]; }];
+    };
     declared-app = {
       volumes = [{ claim = "data"; slot = "a"; into = "data"; }];
       uid = 1; gid = 1;
@@ -43,5 +48,6 @@
       streams = { root = "tank/backups/streams/zfs"; sub = "drbd"; };
     };
     streams.senders = [ "node-a" "node-b" ];
+    stores.rented = { endpoint = "https://s3.example.net"; region = "example-1"; root = "tank/backups/s3/rented"; mount = "/mnt/s3-backup/rented"; };
   };
 }

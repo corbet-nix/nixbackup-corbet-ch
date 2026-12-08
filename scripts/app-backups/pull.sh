@@ -3,7 +3,8 @@
 # pull.sh — the S3 case of lib.appBackups (one generic script; every per-bucket value comes from the environment of its CronJob).
 #
 # Runs on the RECEIVER (a pod with the bucket's dataset as /backup and the arrival directory as /arrived) and reads the app's bucket
-# through the S3 gateway that serves it, with a READ-ONLY user of that bucket. Back up at the level the app thinks in: the copy is the
+# through the S3 gateway that serves it, with a READ-ONLY user of that bucket, or (a store bucket) straight from a plain S3 store with
+# the bucket's own key; SRC_CA says whose CA signs the source (gateway = the mounted /ca/ca.crt, system = the public roots). Back up at the level the app thinks in: the copy is the
 # app's objects as plain files, so a restore needs nothing but an S3 endpoint to copy them back to.
 #   1. /backup must be the bucket's dataset (the marker .app-backup/dataset names it) and ready (a declared seed has finished);
 #   2. the `must` prefixes must list something: an empty or wrong bucket never reaches the sync (it would delete the copy);
@@ -17,7 +18,12 @@ say() { echo "app-backup s3 $BUCKET: $*"; }
 die() { echo "app-backup s3 $BUCKET: $*" >&2; exit 1; }
 [ "$(cat /backup/.app-backup/dataset 2>/dev/null)" = "$DATASET" ] || die "/backup is not the dataset $DATASET (not mounted?)"
 [ -e /backup/.app-backup/ready ] || die "the dataset is not ready (its seed has not finished)"
-conn="--ca-cert /ca/ca.crt --retries 5 --low-level-retries 20 --timeout 120s"
+conn="--retries 5 --low-level-retries 20 --timeout 120s"
+case "${SRC_CA:-gateway}" in
+  gateway) conn="--ca-cert /ca/ca.crt $conn" ;;
+  system) ;;
+  *) die "SRC_CA must be gateway or system, not $SRC_CA" ;;
+esac
 for p in ${MUST:-}; do
   [ "$p" = . ] && p=
   rclone lsf --max-depth 1 $conn "src:$BUCKET/$p" 2>/dev/null | head -n 1 | grep -q . \
