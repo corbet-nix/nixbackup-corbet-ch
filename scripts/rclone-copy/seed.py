@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 """Stage the files an rclone mount's VFS cache holds COMPLETE and UPLOADED, so a copy job need not download them again.
 
-  seed.py CACHE_DIR DEST STAGE LIST USER GROUP
+  seed.py CACHE_DIR DEST STAGE LIST USER GROUP [REMOTE]
 
 CACHE_DIR is the mount's --cache-dir. rclone (vfs/vfscache, checked against 1.76) keeps two trees below it, both named after the
 mounted remote and its root: vfs/<remote>/<path> holds the data (sparse: only the downloaded ranges are real) and
@@ -13,7 +13,9 @@ vfsMeta/<remote>/<path> one JSON object per item:
   Fingerprint      "<size>,<modtime UTC>[,<hash>]" of the REMOTE object the item was last read from or written to
   Dirty            true from the first local write until the upload has finished
 
-An item is staged only when ALL of these hold: exactly one remote directory below vfsMeta (the mount's); the JSON parses;
+REMOTE names the mount's directory below vfs/ and vfsMeta/ (the mounted remote's name; the mount is of the remote's root, so
+its paths are the bucket's); without it there must be exactly one directory below vfsMeta/. An item is staged only when ALL of these
+hold: the JSON parses;
 Dirty is false; Size > 0; Rs covers [0, Size) (never a sparse partial); the Fingerprint's size equals Size and its modtime
 parses; the data file is a regular file of Size bytes; DEST has nothing at that path; and the name needs no rclone encoding
 (no newline, no NUL/slash/dot look-alikes, no quote rune, valid UTF-8). After the copy the data file and the metadata are
@@ -145,6 +147,7 @@ def copy_data(src, dst, size):
 
 def main():
     cache_dir, dest, stage, list_path, user, group = sys.argv[1:7]
+    remote = sys.argv[7] if len(sys.argv) > 7 and sys.argv[7] else None
     uid, gid = pwd.getpwnam(user).pw_uid, grp.getgrnam(group).gr_gid
 
     # STAGE: a leftover is cleared of what the previous run staged, never of anything else
@@ -188,16 +191,25 @@ def main():
         os.replace(tmp, list_path)
 
     meta_top = os.path.join(cache_dir, "vfsMeta")
-    try:
-        remotes = sorted(e for e in os.listdir(meta_top) if os.path.isdir(os.path.join(meta_top, e)))
-    except FileNotFoundError:
-        remotes = []
-    if len(remotes) != 1:
-        log(f"{meta_top} holds {len(remotes)} remote directories, not exactly one; nothing staged")
+    if remote is None:
+        try:
+            remotes = sorted(e for e in os.listdir(meta_top) if os.path.isdir(os.path.join(meta_top, e)))
+        except FileNotFoundError:
+            remotes = []
+        if len(remotes) != 1:
+            log(f"{meta_top} holds {len(remotes)} remote directories, not exactly one, and no remote is named; nothing staged")
+            write_list()
+            return 0
+        remote = remotes[0]
+    if "/" in remote or remote in (".", ".."):
+        log(f"{remote!r} is not a remote name; refusing")
+        return 1
+    meta_root = os.path.join(meta_top, remote)
+    data_root = os.path.join(cache_dir, "vfs", remote)
+    if not os.path.isdir(meta_root):
+        log(f"{meta_root} does not exist (an empty cache); nothing staged")
         write_list()
         return 0
-    meta_root = os.path.join(meta_top, remotes[0])
-    data_root = os.path.join(cache_dir, "vfs", remotes[0])
     stage_rel = os.path.relpath(stage, dest)
 
     counts = {}

@@ -187,7 +187,18 @@ let
           The --cache-dir of an rclone mount (--vfs-cache-mode full or writes) of the SAME crypt remote, mounted at its root; null =
           download everything. Files the mount holds complete and uploaded are taken from its cache instead of being downloaded,
           each proven against the bucket by `rclone cryptcheck` first (see the module header). The cache must hold exactly one
-          remote directory below vfsMeta/ (the mount's); otherwise nothing is taken from it. Read as root. Requires `crypt`.
+          remote directory below vfsMeta/ (the mount's), unless `vfsCacheRemote` names it. Read as root. Requires `crypt`.
+        '';
+      };
+
+      vfsCacheRemote = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "MEDIA";
+        description = ''
+          The name of the mounted remote: the mount's directory inside `vfsCache` (below vfs/ and vfsMeta/; the mount is of the
+          remote's root, so its paths are the bucket's). Null = the only directory below vfsMeta/ (with several, nothing is taken
+          from the cache).
         '';
       };
 
@@ -257,7 +268,9 @@ let
       set -u
       export PATH=${lib.makeBinPath [ pkgs.coreutils ]}
       ${pkgs.python3}/bin/python3 -I ${seedScript} ${esc j.vfsCache} ${esc j.destination} ${esc "${j.destination}/${stageName}"} \
-        "$STATE_DIRECTORY/seed-list" ${esc j.user} ${esc j.group} || {
+        "$STATE_DIRECTORY/seed-list" ${esc j.user} ${esc j.group} ${
+          esc (if j.vfsCacheRemote == null then "" else j.vfsCacheRemote)
+        } || {
         date +%s > "$STATE_DIRECTORY/failed" && chown ${esc "${j.user}:${j.group}"} "$STATE_DIRECTORY/failed"
         exit 1
       }

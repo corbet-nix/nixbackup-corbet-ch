@@ -407,6 +407,7 @@
                       destination = "/nonexistent/copy";
                       requireMountpoint = false;
                       vfsCache = "/nonexistent/cache";
+                      vfsCacheRemote = "MEDIA";
                       # the build user of the check's sandbox: the seed step hands its files to the job's user and group
                       user = "nixbld";
                       group = "nixbld";
@@ -490,6 +491,8 @@
                 cache recordings/take-2.mp4 dirty full
                 cache recordings/take-3.mp4 clean half
                 cache recordings/take-4.mp4 clean full corrupt
+                # a stale directory of an earlier remote beside the mount's: only the named one (MEDIA) is read
+                mkdir -p cache/vfsMeta/OLD cache/vfs/OLD
 
                 sed "s|/nonexistent/copy|$PWD/copy|g; s|/nonexistent/cache|$PWD/cache|g" "$job" > job.sh
                 sed "s|/nonexistent/copy|$PWD/copy|g; s|/nonexistent/cache|$PWD/cache|g" "$seed" > seed.sh
@@ -511,6 +514,14 @@
                 grep -q 'cache_files=1 ' state/summary || { cat state/summary >&2; fail "the summary does not count one file from the cache"; }
                 [ ! -e copy/.nixbackup-seed ] || fail "the staging directory outlived the run"
                 echo "ok   - a complete, uploaded cache item is taken after its proof and not downloaded; dirty, partial and corrupted items are downloaded"
+
+                # 1b. without vfsCacheRemote, a cache holding two remote directories gives nothing (never a guess)
+                grep -q " MEDIA || {" seed.sh || fail "the seed step does not pass the remote name"
+                sed "s#$PWD/copy#$PWD/copy-unnamed#g; s# MEDIA || {# \"\" || {#" seed.sh > seed-unnamed.sh; mkdir copy-unnamed
+                env -i HOME="$PWD" STATE_DIRECTORY="$PWD/state" ${pkgs.bash}/bin/bash seed-unnamed.sh > seed.log 2>&1 || { cat seed.log >&2; fail "the unnamed seed step failed"; }
+                grep -q 'not exactly one, and no remote is named; nothing staged' seed.log || { cat seed.log >&2; fail "an unnamed cache with two remote directories was read"; }
+                rm -r copy-unnamed
+                echo "ok   - without a remote name, a cache of several remotes is not read"
 
                 # 2. the next run takes nothing: every file is already in the copy
                 passes
