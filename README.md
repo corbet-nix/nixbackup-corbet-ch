@@ -1,342 +1,349 @@
 # nixbackup
 
-**Backup-destination discipline, learned the hard way, as enforced NixOS
-modules.**
+Backup and replication discipline for a NixOS fleet, packaged as NixOS modules,
+one system-manager module, and three library functions. The modules cover ZFS
+receive-destination safety, runtime bootstrap of missing replication targets,
+ground-truth freshness and integrity monitoring, BTRFS push and pull
+replication, verified file pulls, per-app backups driven by one declared list,
+frozen zvol streaming, a portable mail export, and (for non-NixOS hosts)
+snapper snapshot push. All modules share the `nixbackup.*` option namespace.
 
-Six independently toggleable modules. Three encode the invariants a ZFS
-backup/replication setup needs to actually stay correct over time — not just
-on the day it was built. Each rule here exists because a real, live setup
-violated it and paid for that violation; the fix in every case was not "watch
-more closely" but "make the wrong state structurally harder to reach, and
-verify the right state instead of trusting anything's exit code." The other
-three are a push/pull pair-of-shapes for BTRFS snapshot replication, covering
-the equivalent ground for a filesystem with no equally mature "just import
-it" NixOS module family of its own.
+The repository is one of a set of independent `nix*` repositories. It takes no
+sibling repository as a flake input, and no sibling repository was found that
+takes this one as an input; its only flake input is `nixpkgs`. See
+[Integration with sibling repositories](#integration-with-sibling-repositories).
 
-## The pitch
+## Flake outputs
 
-`zfs send | zfs receive` replication looks solved the day you set it up: the
-first bootstrap lands, the first incremental works, the first status check is
-green. None of that predicts whether it is still correct six months later,
-because three failure modes hide behind a green dashboard and a zero exit
-code:
-
-1. **A receive destination that gets mounted develops a phantom write.**
-   Mount a receive destination's root and its children's own mounts occlude
-   the parent's placeholder directories — a few bytes of directory-entry
-   metadata churn that `zfs receive`'s incremental-safety check cannot tell
-   apart from real data changing. The next incremental refuses
-   ("destination has been modified since most recent snapshot"), even though
-   every child dataset shows zero bytes actually written. It reads exactly
-   like data loss. It is not one. It still costs a manual re-baseline, and it
-   recurs on every root a reboot or a rebuild remounts.
-2. **"Auto-create the destination" flags, across more than one popular
-   replication tool, turn out not to actually create anything.** A newly
-   added child dataset under an already-replicating tree gets no destination
-   at all — the tool logs "destination does not exist, will be rechecked
-   every run" forever and never attempts the create, no matter how long you
-   wait.
-3. **A job's own exit code is not a signal, and a name or mtime is not proof
-   of a complete transfer.** A replication job can exit 0 every single night
-   while silently replicating nothing. A truncated `btrfs receive` can leave
-   behind a directory with a perfectly fresh timestamp and no actual snapshot
-   subvolume inside it. Both look identical to "healthy" from anything that
-   isn't reading the artifact's actual, structural ground truth.
-
-`nixbackup` is the fix for all three, encoded so it can't be quietly
-re-lost: not documentation to remember, but modules that assert the correct
-state, re-apply it on a schedule, and evaluate freshness from ground truth
-rather than from a log line that says "success."
-
-## The six modules
-
-- **`destinations.nix`** (`nixbackup.destinations`) — every backup receive
-  destination dataset stays `canmount=noauto` + `readonly=on`, both SET
-  LOCALLY (a locally-set property always wins over one carried in by a
-  received stream), plus actually unmounted. A boot + timer oneshot
-  re-asserts all three, so nothing — not a stray `zfs set`, not a host
-  rebuild that remounts the pool — can silently reopen the phantom-write
-  divergence described above. The full mechanism is documented in the
-  module's own header comment.
-- **`autobootstrap.nix`** (`nixbackup.autobootstrap`) — a timer that
-  enumerates replication plans at RUNTIME from ZFS user-properties (never a
-  hardcoded list — a plan absent from a hand-list is structurally invisible
-  to anything built around that list) and seeds any destination child that
-  does not exist yet with one `zfs send -w | zfs receive -u`, closing the
-  broken-"auto-create" hole for every newly added child dataset. Every
-  dataset it creates is immediately set to `canmount=noauto` +
-  `readonly=on`, so it starts life already compliant with
-  `nixbackup.destinations`'s invariant, whether or not that module also runs
-  on the same host.
-- **`monitor.nix`** (`nixbackup.monitor`) — the ground-truth freshness
-  evaluator: stats the ARTIFACT a job was supposed to produce, never the
-  job's exit code; reduces freshness by per-leaf MIN, never a recursive MAX
-  that lets one fresh child hide a dead subtree; diffs source against
-  destination structurally so a newly-missing child is its own failure, not
-  silence; detects "husks" (btrfs) — a numbered snapshot directory that
-  exists with no snapshot subvolume ever having landed inside it, which
-  reads as fresh by mtime and is actually empty; applies cadence-aware
-  staleness deadlines (a weekend evaluation still compares against the last
-  weekday the job was expected to run, not an invented deadline); and runs a
-  configurable journal error-budget check per unit, because a unit can exit
-  0 while its own log already recorded a real per-item send/receive
-  failure. Publishes every result to a configurable push-style monitoring
-  endpoint.
-- **`btrbk-push.nix`** (`nixbackup.btrbkPush`) — a declarative front end over
-  the upstream `services.btrbk`, for a host ALLOWED to hold credentials
-  reaching outward toward a backup receiver: the PUSH shape of btrfs
-  replication. This module renders `btrbk`'s own settings from a smaller,
-  opinionated surface; it does not add any scheduling logic of its own — see
-  "Deliberately out of scope" below for why that distinction matters.
-- **`local-snapshots.nix`** (`nixbackup.localSnapshots`) — the SOURCE half of
-  the PULL shape's alternative to `btrbkPush`: local, retained, read-only
-  btrfs snapshots that a remote puller reaches in and picks up over its own
-  SSH connection. Runs on the LESS-trusted box (e.g. a public-internet-facing
-  host), which holds no outbound credential at all in this shape.
-- **`btrbk-pull.nix`** (`nixbackup.btrbkPull`) — the RECEIVER half of the pull
-  pair: this host reaches OUT to a remote node's own `localSnapshots`, picks
-  the newest one, and ships the delta home via `btrfs send -p <parent> |
-  btrfs receive`, falling back to a full send when no shared parent survives.
-  Direction matters: the remote never pushes, so a compromised remote can at
-  most be READ from, never write into the trusted side.
-
-### Per-app backups: back up at the level the app thinks in
-
-- **`lib.appBackups`** — ONE declared list of apps in, everything else out: the Kubernetes objects at the
-  sending cluster and at the receiver, the entries of a secrets sync, the values of the two modules below and
-  a generated table. An app's data is copied in the form the app itself uses, so a restore never depends on the
-  storage layer the app runs on: **S3 objects** stay objects (the receiver PULLS them through the S3 gateway with
-  a read-only user per bucket, or straight from a plain S3 store such as a rented one with the bucket's own key,
-  landing under that store's root; `rclone sync`, only what changed), **files** stay files (a Job mounts the app's
-  volumes exactly as the app sees them, copies its SQLite databases with `.backup` first, and pushes with rsync
-  over ssh to a forced command, `rrsync -wo`), **block devices** stay ZFS streams (`zvolPush`). The history is
-  the receiver's ZFS snapshots, never dated copies.
-- **`appReceiver.nix`** (`nixbackup.appReceiver`) — the receiver: one dataset per bucket and per files app, each
-  with a marker its writers check (an unmounted dataset is never written through its mountpoint), the
-  forced-command doors of the senders (files keys: rrsync on their own directory; sender nodes: an allowlist of
-  `zfs` commands on their own subtree, under a ZFS delegation), and a verification at idle CPU and IO priority,
-  started by each arrival (a path unit, never a timer), whose verdicts are `stampfile` targets of `monitor`.
-  Stream destinations are parents for `destinations` (read-only, unmounted; received zvols are `volmode=none`).
-- **`zvolPush.nix`** (`nixbackup.zvolPush`) — the sender of a block device: on the node that has its
-  filesystem mounted only, one znapzend round per night with `fsfreeze` around the snapshot, raw increments to
-  the node's own subtree on the receiver.
-
-### Deliberately out of scope
-
-**Which datasets to back up, and how often.** This repo has no opinion on
-your retention policy or your pool layout. `nixbackup.btrbkPush`'s
-`snapshotPreserve`/`targetPreserve` and `nixbackup.localSnapshots`/
-`nixbackup.btrbkPull`'s `retain`/`retainDays` are all caller-supplied, passed
-through verbatim — see `checks/` for the specific proof that a caller's own
-values reach the generated config unchanged rather than being silently
-replaced by a default this repo picked for you.
-
-**Reimplementing an existing, mature replication daemon.** `nixbackup` does
-not reimplement `znapzend`, `syncoid`, or anything else that already
-schedules and executes **ZFS** `send`/`receive` on your behalf (`zvolPush` only
-declares one znapzend plan and asks znapzend for one round, on the one node where
-a freeze means something) — it assumes
-one of those (or an equivalent you wrote yourself) already exists, stamps the
-ZFS user-properties `destinations.nix`/`autobootstrap.nix` read, and does the
-routine incremental work. Those two modules, plus `monitor.nix`, cover the
-three specific gaps those tools tend to share: destination-mount safety, the
-broken-autoCreation hole for new children, and ground-truth freshness
-evaluation instead of trusting the tool's own reported success.
-
-This does NOT extend to the **btrfs** side (`btrbk-push.nix`/
-`local-snapshots.nix`/`btrbk-pull.nix`): unlike ZFS, there is no equally
-mature, "just import it" NixOS module family for a pull-based btrfs
-replication pair, so this repo ships one — `btrbk-push.nix` is a thin
-wrapper around the upstream `services.btrbk` tool (not a competing
-scheduler), and `local-snapshots.nix`/`btrbk-pull.nix` are a small, from-
-scratch implementation of the pull shape, kept intentionally minimal (one
-subvolume tree, one remote) rather than growing into a general-purpose
-replication engine.
-
-## Status
-
-**Pre-alpha, all six modules real and checked in CI.** The first three were
-extracted and generalized from a working setup — each rule above corresponds
-to an incident that was actually hit, root-caused, and fixed on that setup
-before being pulled out here with every site-specific value replaced by a
-generic parameter. The btrfs trio (`btrbk-push`/`local-snapshots`/
-`btrbk-pull`) was extracted the same way from a real pull-based offsite
-backup. Not yet run against a second, independent real ZFS pool. Nothing
-advertised here is invented or missing; nothing is claimed as battle-tested
-beyond what the checks below cover until it has actually run elsewhere.
-
-`nix flake check` runs these checks, from the placeholder system in
-[examples/host](examples/host):
-
-| check | what it establishes |
+| output | contents |
 |---|---|
-| `modules-evaluate` | all six modules compose into one NixOS system — catches type errors, failed assertions and option renames |
-| `destinations-enforce-invariants` | the generated unit pins `canmount=noauto` and `readonly=on`, compares against the **local** property source, and unmounts an already-mounted destination |
-| `monitor-min-reduces-freshness` | every snapshot listing is depth-limited, freshness reduces across datasets by taking the **oldest**, the push URL composes as `<base>/<key><suffix>?<query>` with the caller's own `pushUrlSuffix`, and every cadence call passes its weekday list as one quoted argument |
-| `monitor-cadence-resolves-to-the-last-expected-run` | **executes** the generated cadence arithmetic: a weekend evaluation resolves to Friday's run, a pre-run-hour evaluation to the previous run, and the run minute itself already counts as today's |
-| `btrbkpush-passes-through-caller-policy-verbatim` | the caller's own `snapshotPreserve`/`targetPreserve`/`incremental` reach `services.btrbk`'s settings unchanged — this module renders, it does not invent a policy |
-| `localsnapshots-retain-is-wired` | the generated script retires past the CALLER's `retain` count, not this module's own default |
-| `btrbkpull-preserves-newest-and-falls-back-to-full-send` | the newest received snapshot is never a retention candidate, and a missing shared parent degrades to a full send instead of failing outright |
-| `btrbkpull-requires-remotehost` | omitting the one fact this module cannot guess (`remoteHost`) fails the build; supplying it does not |
-| `localsnapshots-requires-source-and-snapshotdir` | same proof, for `localSnapshots`' `source`/`snapshotDir` |
+| `nixosModules` | `destinations`, `autobootstrap`, `monitor`, `btrbkPush`, `localSnapshots`, `btrbkPull`, `filesPull`, `appReceiver`, `zvolPush`, `mailExport` |
+| `systemManagerModules` | `snapperBackup` (system-manager only; no `nixosModules` export) |
+| `lib` | `tree`, `appBackups`, `appBackupImage` |
+| `checks` | the checks listed under [Checks and tests](#checks-and-tests), for `x86_64-linux` and `aarch64-linux` |
+| `formatter` | `nixfmt-rfc-style` for each supported system |
 
-These are behavioural, not cosmetic, and each guards a failure that is
-invisible rather than loud. Dropping `-s local` still passes a naive
-"is canmount noauto?" check while losing to the next received stream. Reducing
-freshness by newest instead of oldest lets one fresh child keep an entire dead
-subtree green — the dashboard reads healthy while the backup is dead. Every
-required-option check above is proven in BOTH directions: omitted fails,
-supplied succeeds — not just "it evaluates when every field happens to be
-filled in".
+There is no `packages` output.
 
-What the checks do **not** establish: that any of this works against real ZFS
-or btrfs. They assert the units the modules generate; they do not create a
-pool, receive a stream, or mount anything. Only running it elsewhere does
-that.
+## Options
 
-- [x] `nixosModules.destinations` (`modules/destinations.nix`)
-- [x] `nixosModules.autobootstrap` (`modules/autobootstrap.nix`)
-- [x] `nixosModules.monitor` (`modules/monitor.nix`)
-- [x] `nixosModules.btrbkPush` (`modules/btrbk-push.nix`)
-- [x] `nixosModules.localSnapshots` (`modules/local-snapshots.nix`)
-- [x] `nixosModules.btrbkPull` (`modules/btrbk-pull.nix`)
-- [x] `nixosModules.appReceiver` (`modules/app-receiver.nix`), `nixosModules.zvolPush` (`modules/zvol-push.nix`), `lib.appBackups` (`lib/app-backups.nix`): evaluated and checked (`appbackups-zfs-door-stays-in-its-subtree` executes the stream door, `appbackups-lib-generates`); not yet run against a real receiver
+Every option below is declared in `modules/`. "required (no default)" means
+evaluation fails when the option is omitted. `mkEnableOption` options default
+to `false`.
+
+### `nixbackup.destinations` — `modules/destinations.nix`
+
+Enforces `canmount=noauto` and `readonly=on` (both set locally) plus an
+unmounted state on backup receive-destination datasets, re-asserted by a
+boot-style oneshot and a timer.
+
+| option | type | default | purpose |
+|---|---|---|---|
+| `nixbackup.destinations.enable` | bool | `false` | Enable the invariant enforcement service and timer. |
+| `nixbackup.destinations.datasets` | list of string | `[ ]` | Receive-destination datasets to enforce; enabling with an empty list fails an assertion. |
+| `nixbackup.destinations.recursive` | bool | `true` | Also enforce on every existing descendant of each listed dataset. |
+| `nixbackup.destinations.interval` | string | `"1h"` | Re-assertion interval (`OnUnitActiveSec`); the first run is `OnActiveSec = "2min"`. |
+
+### `nixbackup.autobootstrap` — `modules/autobootstrap.nix`
+
+Discovers replication plan roots at runtime from ZFS user-properties and seeds
+each missing destination dataset with one `zfs send -w | zfs receive -u`.
+
+| option | type | default | purpose |
+|---|---|---|---|
+| `nixbackup.autobootstrap.enable` | bool | `false` | Enable the bootstrap service and timer. |
+| `nixbackup.autobootstrap.sourcePool` | string | required (no default) | Root dataset scanned recursively for plan roots. |
+| `nixbackup.autobootstrap.enabledProperty` | string | `"org.nixbackup:enabled"` | Local user-property marking a plan root when its value is `on`. |
+| `nixbackup.autobootstrap.destinationProperty` | string | `"org.nixbackup:destination"` | User-property on a plan root holding its destination dataset. |
+| `nixbackup.autobootstrap.declaredDestinations` | attrs of string | `{ }` | Declared source-to-destination map; wins over the stored property and seeds the root even when its properties are not stored yet. |
+| `nixbackup.autobootstrap.excludePatterns` | list of string | `[ ]` | Dataset prefixes (exact or `prefix/*`) skipped on both sides. |
+| `nixbackup.autobootstrap.interval` | string | `"1d"` | Scan interval (`OnUnitActiveSec`); first run is `OnActiveSec = "15min"`. |
+| `nixbackup.autobootstrap.timeoutSec` | string | `"2h"` | `TimeoutStartSec` of the bootstrap service. |
+
+### `nixbackup.monitor` — `modules/monitor.nix`
+
+Evaluates configured backup targets from their artifacts on a timer and pushes
+one result per target to a push-style endpoint. Enabling with no targets and no
+journal checks fails an assertion.
+
+| option | type | default | purpose |
+|---|---|---|---|
+| `nixbackup.monitor.enable` | bool | `false` | Enable the evaluation service and timer. |
+| `nixbackup.monitor.pushUrl` | string | required (no default) | Base URL of the push endpoint. |
+| `nixbackup.monitor.pushUrlSuffix` | string | `""` | Path inserted after the key and before the query string. |
+| `nixbackup.monitor.group` | string | `"backups"` | Prefix of the push key: `<group>_<name>`. |
+| `nixbackup.monitor.tokenFile` | null or string | `null` | File holding a bearer token; null sends no Authorization header. |
+| `nixbackup.monitor.interval` | string | `"6h"` | Evaluation interval (`OnUnitActiveSec`); first run is `OnActiveSec = "10min"`. |
+| `nixbackup.monitor.targets` | attrs of target submodule | `{ }` | Targets to evaluate; each attribute name is one push key. |
+| `nixbackup.monitor.journalChecks` | attrs of journal-check submodule | `{ }` | Units whose own journals are scanned for failure signatures. |
+
+Each result is `POST <pushUrl>/<group>_<name><pushUrlSuffix>?success=<true|false>&error=<url-encoded text>`.
+
+#### `nixbackup.monitor.targets.<name>`
+
+| option | type | default | purpose |
+|---|---|---|---|
+| `...kind` | enum: `btrfs-received`, `btrfs-mtime`, `zfs-leaves`, `stampfile`, `zfs-dynamic` | required (no default) | How freshness is derived from the artifact. |
+| `...paths` | list of string | `[ ]` | Filesystem paths or ZFS datasets to evaluate; unused for `zfs-dynamic`. |
+| `...maxAgeHours` | int | `0` | Age in hours above which the target fails; for `zfs-dynamic` only a fallback when `cadence` is unset. |
+| `...excludePatterns` | list of string | `[ ]` | `zfs-dynamic` only: prefixes excluded from the structural diff and freshness scan on both sides. |
+| `...retainedDestinationPatterns` | list of string | `[ ]` | `zfs-dynamic` only: destination prefixes accepted as deliberately retained after their source disappeared. |
+| `...enabledProperty` | string | `"org.nixbackup:enabled"` | `zfs-dynamic` only: plan-root property, kept in sync with `autobootstrap`. |
+| `...destinationProperty` | string | `"org.nixbackup:destination"` | `zfs-dynamic` only: destination property, kept in sync with `autobootstrap`. |
+| `...scanRoot` | string | `""` | `zfs-dynamic` only: root scanned for plan roots; required for that kind. |
+| `...cadence` | null or cadence submodule | `null` | `zfs-dynamic` only: cadence-aware deadline instead of the flat `maxAgeHours`. |
+
+#### `nixbackup.monitor.targets.<name>.cadence` and `nixbackup.monitor.journalChecks.<name>.since`
+
+| option | type | default | purpose |
+|---|---|---|---|
+| `...weekdays` | list of enum: `Mon` … `Sun` | `[ "Mon" "Tue" "Wed" "Thu" "Fri" ]` | Weekdays the job is expected to run, UTC. |
+| `...atHour` | int 0–23 | required (no default) | Expected run hour, UTC. |
+| `...atMinute` | int 0–59 | `0` | Expected run minute, UTC. |
+| `...slackHours` | unsigned int | `2` | Hours of slack after the expected run before a missing artifact counts as stale. |
+
+#### `nixbackup.monitor.journalChecks.<name>`
+
+| option | type | default | purpose |
+|---|---|---|---|
+| `...unit` | string | required (no default) | systemd unit whose journal is scanned; its exit code is not consulted. |
+| `...patterns` | list of string | required (no default) | `grep -E` alternation; any match in the window is a failure. |
+| `...since` | cadence submodule | required (no default) | Cadence defining the scan window's start. |
+| `...excludeDestinationsOf` | null or string | `null` | Name of a `targets` entry of kind `zfs-dynamic` whose excluded prefixes, resolved to destination paths, are filtered out. |
+| `...excludeDestinations` | list of string | `[ ]` | Destination paths named literally whose matching failures are accepted. |
+| `...excludeCondition` | null or string | `null` | One ERE naming the accepted failure condition; required whenever an exclusion is configured. |
+
+### `nixbackup.btrbkPush` — `modules/btrbk-push.nix`
+
+Renders settings for the upstream `services.btrbk` module: the push shape of
+BTRFS replication, run on a host that may hold outbound credentials.
+
+| option | type | default | purpose |
+|---|---|---|---|
+| `nixbackup.btrbkPush.enable` | bool | `false` | Enable the btrbk instance. |
+| `nixbackup.btrbkPush.targetHost` | string | required (no default) | btrbk target hostname. |
+| `nixbackup.btrbkPush.targetUser` | string | `"root"` | SSH user on the target. |
+| `nixbackup.btrbkPush.targetPath` | path | required (no default) | Receive directory on the target. |
+| `nixbackup.btrbkPush.sshIdentityFile` | path | required (no default) | SSH private key used by the push. |
+| `nixbackup.btrbkPush.subvolumes` | list of string | required (no default) | Source subvolumes, named relative to `sourceVolume`. |
+| `nixbackup.btrbkPush.sourceVolume` | path | required (no default) | Parent volume and location of btrbk's `snapshot_dir`. |
+| `nixbackup.btrbkPush.snapshotDir` | path | required (no default) | Where btrbk keeps local snapshots before shipping them. |
+| `nixbackup.btrbkPush.snapshotPreserve` | string | required (no default) | btrbk `snapshot_preserve` on the source. |
+| `nixbackup.btrbkPush.targetPreserve` | string | required (no default) | btrbk `target_preserve` on the receiver. |
+| `nixbackup.btrbkPush.incremental` | enum: `yes`, `strict`, `no` | `"strict"` | btrbk `incremental` setting. |
+
+The module always renders `send_compressed_data = "yes"`, `stream_compress = "no"`
+and `target_preserve_min = "no"`, and schedules the instance hourly.
+
+### `nixbackup.localSnapshots` — `modules/local-snapshots.nix`
+
+Creates local, retained, read-only BTRFS snapshots for a remote puller. The
+source half of the pull pair.
+
+| option | type | default | purpose |
+|---|---|---|---|
+| `nixbackup.localSnapshots.enable` | bool | `false` | Enable the snapshot service and timer. |
+| `nixbackup.localSnapshots.source` | path | required (no default) | BTRFS subvolume to snapshot. |
+| `nixbackup.localSnapshots.snapshotDir` | path | required (no default) | Snapshot directory; must be on the same BTRFS filesystem as `source`. |
+| `nixbackup.localSnapshots.retain` | int | `24` | Number of snapshots kept; older ones are deleted on each run. |
+| `nixbackup.localSnapshots.onCalendar` | string | `"hourly"` | systemd `OnCalendar=` for the snapshot timer. |
+
+### `nixbackup.btrbkPull` — `modules/btrbk-pull.nix`
+
+Reaches out to a remote `localSnapshots`, picks the newest snapshot and receives
+the delta (or a full send when no shared parent survives). The receiver half.
+
+| option | type | default | purpose |
+|---|---|---|---|
+| `nixbackup.btrbkPull.enable` | bool | `false` | Enable the pull service and timer. |
+| `nixbackup.btrbkPull.remoteHost` | string | required (no default) | Address of the node to pull from. |
+| `nixbackup.btrbkPull.remoteUser` | string | `"root"` | SSH user on the remote node. |
+| `nixbackup.btrbkPull.remoteSnapshotDir` | path | required (no default) | Remote snapshot directory; must match the remote's `localSnapshots.snapshotDir`. |
+| `nixbackup.btrbkPull.targetPath` | path | required (no default) | Receive directory on this host; must be a real BTRFS filesystem. |
+| `nixbackup.btrbkPull.sshIdentityFile` | path | required (no default) | Private key for the pull. |
+| `nixbackup.btrbkPull.retainDays` | int | `14` | Delete received snapshots older than this many days; the newest is always kept. |
+| `nixbackup.btrbkPull.onCalendar` | string | `"03:30"` | systemd `OnCalendar=` for the pull. |
+
+### `nixbackup.filesPull` — `modules/files-pull.nix`
+
+Copies a short list of files from a remote home over SSH, verifies the copy
+against the remote with `sha256sum` before replacing anything, and fails the
+unit on any mismatch. There is no `enable` option: the module is active when at
+least one job is declared.
+
+| option | type | default | purpose |
+|---|---|---|---|
+| `nixbackup.filesPull.jobs` | attrs of job submodule | `{ }` | Named pulls; each becomes `nixbackup-files-pull-<name>.service` and a timer. |
+
+Each `nixbackup.filesPull.jobs.<name>`:
+
+| option | type | default | purpose |
+|---|---|---|---|
+| `...remote` | string | required (no default) | SSH destination (`user@host`). |
+| `...sshOptions` | list of string | `[ ]` | Extra ssh arguments; `BatchMode=yes` and `StrictHostKeyChecking=yes` are always set. |
+| `...root` | string | required (no default) | Remote directory the paths are relative to. |
+| `...paths` | non-empty list of string | required (no default) | Relative files below `root`; absolute paths and `..` are rejected by an assertion. |
+| `...destination` | string | required (no default) | Local directory receiving the files; it must already exist. |
+| `...schedule` | string | `"weekly"` | systemd `OnCalendar=` of the pull (`Persistent = true`). |
+
+### `nixbackup.appReceiver` — `modules/app-receiver.nix`
+
+The receiver side of `lib.appBackups`: datasets for bucket and file copies,
+forced-command SSH doors for senders, and an idle-priority verification started
+by an arrival path unit.
+
+| option | type | default | purpose |
+|---|---|---|---|
+| `nixbackup.appReceiver.enable` | bool | `false` | Enable the receiver's units and users. |
+| `nixbackup.appReceiver.stateDir` | string | `"/var/lib/app-backups"` | Arrival stamps and verdicts. |
+| `nixbackup.appReceiver.buckets` | list of attrs | `[ ]` | `lib.appBackups` `host.buckets` entries (`bucket`, `dataset`, `mount`, `seed`). |
+| `nixbackup.appReceiver.files.user` | string | `"app-backup"` | Unprivileged user the file pushes write as. |
+| `nixbackup.appReceiver.files.apps` | list of attrs | `[ ]` | `host.files` entries (`app`, `dataset`, `mount`). |
+| `nixbackup.appReceiver.files.keys` | attrs of string | `{ }` | Public push key per file app; an app without a key gets no door. |
+| `nixbackup.appReceiver.files.from` | list of string | `[ ]` | Source addresses the file keys are accepted from. |
+| `nixbackup.appReceiver.streams.user` | string | `"zvol-stream"` | Unprivileged user the stream receives run as. |
+| `nixbackup.appReceiver.streams.resources` | list of string | `[ ]` | `host.streams` resources. |
+| `nixbackup.appReceiver.streams.prefixes` | attrs of string | `{ }` | `host.streamPrefixes`: sender to destination subtree. |
+| `nixbackup.appReceiver.streams.senders` | attrs of sender submodule | `{ }` | Sender nodes, keyed like `prefixes`. |
+| `nixbackup.appReceiver.verifyItems` | list of attrs | `[ ]` | `lib.appBackups` `verifyItems` entries. |
+| `nixbackup.appReceiver.monitorTargets` | attrs | derived (read-only) | One `stampfile` monitor target per verified item. |
+| `nixbackup.appReceiver.maxAgeHours` | int | `26` | Freshness deadline used by the derived monitor targets. |
+| `nixbackup.appReceiver.receiveDestinations` | list of string | derived (read-only) | Stream destination roots, for `destinations.datasets`. |
+
+Each `nixbackup.appReceiver.streams.senders.<name>`:
+
+| option | type | default | purpose |
+|---|---|---|---|
+| `...address` | string | required (no default) | The one address the sender's key is accepted from. |
+| `...key` | string | required (no default) | The sender's public key. |
+
+### `nixbackup.zvolPush` — `modules/zvol-push.nix`
+
+The sender side of `lib.appBackups` streams: one znapzend round per night,
+with the mounted filesystem frozen around the snapshot, sending raw increments
+to the receiver. Each stream gets a `zvol-push-<name>` service and timer, gated
+by `ConditionPathIsMountPoint` on the stream's mountpoint.
+
+| option | type | default | purpose |
+|---|---|---|---|
+| `nixbackup.zvolPush.enable` | bool | `false` | Enable the per-stream units and SSH configuration. |
+| `nixbackup.zvolPush.streams` | attrs of stream submodule | `{ }` | Streams by name; the name is the destination's last path element. |
+| `nixbackup.zvolPush.hostAlias` | string | required (no default) | SSH `Host` alias of the receiver. |
+| `nixbackup.zvolPush.hostName` | string | required (no default) | Receiver address. |
+| `nixbackup.zvolPush.user` | string | required (no default) | Receiver's stream user. |
+| `nixbackup.zvolPush.identityFile` | string | required (no default) | SSH identity for the receiver. |
+| `nixbackup.zvolPush.knownHosts` | string | required (no default) | Receiver host-key line(s). |
+| `nixbackup.zvolPush.destinationRoot` | string | required (no default) | This node's subtree on the receiver. |
+| `nixbackup.zvolPush.sourcePlan` | string | required (no default) | znapzend retention on the source. |
+| `nixbackup.zvolPush.destinationPlan` | string | required (no default) | znapzend retention on the receiver. |
+| `nixbackup.zvolPush.onCalendar` | string | required (no default) | When the nightly round runs. |
+
+Each `nixbackup.zvolPush.streams.<name>`:
+
+| option | type | default | purpose |
+|---|---|---|---|
+| `...dataset` | string | required (no default) | Zvol or dataset to snapshot and send. |
+| `...mountpoint` | string | required (no default) | Where its filesystem is mounted on the sending node. |
+| `...after` | list of string | `[ ]` | Units the round runs after. |
+
+### `nixbackup.mailExport` — `modules/mail-export.nix`
+
+Mirrors IMAP mailboxes to Maildir with mbsync and CalDAV/CardDAV collections to
+`.ics`/`.vcf` with vdirsyncer: a daily incremental job plus one independent
+monthly full copy. Success is two stamp files (`state/stamp-daily`,
+`state/stamp-full`) suitable for `monitor` targets of kind `stampfile`.
+
+| option | type | default | purpose |
+|---|---|---|---|
+| `nixbackup.mailExport.enable` | bool | `false` | Enable the export users, services and timers. |
+| `nixbackup.mailExport.rootDir` | path | required (no default) | Directory receiving the export. |
+| `nixbackup.mailExport.requireMountpoint` | bool | `true` | Refuse to run unless `rootDir` is a mountpoint. |
+| `nixbackup.mailExport.user` | string | `"mailexport"` | System user the jobs run as. |
+| `nixbackup.mailExport.group` | string | `"mailexport"` | Group of that user. |
+| `nixbackup.mailExport.imap.host` | string | required (no default) | IMAP server (implicit TLS). |
+| `nixbackup.mailExport.imap.port` | port | `993` | IMAPS port. |
+| `nixbackup.mailExport.dav.baseUrl` | string | required (no default) | CalDAV/CardDAV base URL with a trailing slash. |
+| `nixbackup.mailExport.dav.calendarPath` | string | `"cal/@ACCOUNT@/"` | Calendar home relative to `baseUrl`. |
+| `nixbackup.mailExport.dav.contactPath` | string | `"card/@ACCOUNT@/"` | Address-book home relative to `baseUrl`. |
+| `nixbackup.mailExport.loginTemplate` | string | `"@ACCOUNT@"` | Login string; `@ACCOUNT@` becomes the account name. |
+| `nixbackup.mailExport.passwordFile` | null or path | `null` | Shared password file, read through a systemd credential. |
+| `nixbackup.mailExport.accounts` | attrs of account submodule | `{ }` | Accounts to export, keyed by account name. |
+| `nixbackup.mailExport.dailyAt` | string | `"01:40"` | `OnCalendar=` of the incremental job. |
+| `nixbackup.mailExport.fullOn` | string | `"*-*-01 00:30:00"` | `OnCalendar=` of the monthly full copy. |
+| `nixbackup.mailExport.fullKeep` | null or positive int | `null` | Newest full copies to keep; null keeps all. |
+| `nixbackup.mailExport.timeout` | string | `"12h"` | `TimeoutStartSec` of both jobs. |
+
+Each `nixbackup.mailExport.accounts.<name>`:
+
+| option | type | default | purpose |
+|---|---|---|---|
+| `...login` | null or string | `null` | Login for this account; null uses `loginTemplate`. |
+| `...passwordFile` | null or path | `null` | Per-account password file; null uses the module's `passwordFile`. |
+| `...mail` | bool | `true` | Mirror this account's mailboxes. |
+| `...dav` | bool | `true` | Mirror this account's calendars and contacts. |
+| `...directory` | string | the attribute name | Directory name below `current/` and `full/<month>/`. |
+
+An account needs a password file of its own or the module's `passwordFile`, and
+at least one account must be declared; both are assertions.
+
+### `nixbackup.snapperBackup` — `modules/snapper-backup.nix`
+
+Exported only as `systemManagerModules.snapperBackup`. It renders snapper-backup
+(`snbk`) configuration and SSH transport for a non-NixOS system-manager host,
+and pins the package's `snapper-backup.timer` schedule through a systemd
+drop-in.
+
+| option | type | default | purpose |
+|---|---|---|---|
+| `nixbackup.snapperBackup.enable` | bool | `false` | Render the backup configs, SSH config, timer drop-in and reapply service. |
+| `nixbackup.snapperBackup.targetHost` | string | required (no default) | SSH host or alias for the receiver. |
+| `nixbackup.snapperBackup.targetUser` | string | `"root"` | SSH user on the target. |
+| `nixbackup.snapperBackup.targetPathPrefix` | path | required (no default) | Base receive directory; each backup's `targetSubvolume` is appended. |
+| `nixbackup.snapperBackup.sshIdentityFile` | path | required (no default) | SSH private key used by the push. |
+| `nixbackup.snapperBackup.sshExtraConfig` | lines | `""` | Extra lines spliced verbatim into the generated `Host` block. |
+| `nixbackup.snapperBackup.onCalendar` | string | `"hourly"` | `OnCalendar=` pinned on `snapper-backup.timer`. |
+| `nixbackup.snapperBackup.targetToolBins` | attrs of path | one entry per tool (see below) | Bare tool name to path on the receiver, rendered as snbk `target-<tool>-bin`. |
+| `nixbackup.snapperBackup.backups` | attrs of backup submodule | `{ }` | One entry per snapper config; the attribute name must match the snapper config name. |
+| `nixbackup.snapperBackup.distro` | enum: `arch`, `cachyos` | `"arch"` | Selects the distro's snapper config-template package, if any. |
+| `nixbackup.snapperBackup.archPackages` | list of string | derived (read-only) | Package names for the selected `distro`; `arch` yields `[ ]`. |
+
+The default `targetToolBins` is `btrfs`, `cat`, `ls`, `mkdir`, `rm`, `rmdir` and
+`sha256sum`, each at `/run/current-system/sw/bin/<tool>`.
+
+Each `nixbackup.snapperBackup.backups.<name>`:
+
+| option | type | default | purpose |
+|---|---|---|---|
+| `...sourcePath` | path | required (no default) | Local path this snapper config snapshots. |
+| `...targetSubvolume` | string | required (no default) | Subvolume name under `targetPathPrefix` on the receiver. |
 
 ## Usage
 
-The three modules work independently or together; a typical host enables
-all three.
-
-### destinations: enforce the receive-destination invariant
+Minimal flake wiring two modules into one NixOS host:
 
 ```nix
 {
   inputs.nixbackup.url = "github:<you>/nixbackup";
 
   outputs = { self, nixpkgs, nixbackup }: {
-    nixosConfigurations.myhost = nixpkgs.lib.nixosSystem {
+    nixosConfigurations.host-a = nixpkgs.lib.nixosSystem {
+      system = "x86_64-linux";
       modules = [
         nixbackup.nixosModules.destinations
+        nixbackup.nixosModules.monitor
         {
           nixbackup.destinations = {
             enable = true;
-
-            # REQUIRED: at least one backup receive-destination dataset.
-            datasets = [
-              "tank/backups/dbs"
-              "tank/backups/office"
-            ];
-
-            # Optional; shown here are the defaults:
-            # recursive = true;   # also enforce on every existing descendant
-            # interval = "1h";    # re-assertion cadence (plus once at boot)
+            datasets = [ "tank/backups/dbs" ];
           };
-        }
-      ];
-    };
-  };
-}
-```
 
-### autobootstrap: close the broken-autoCreation hole
-
-```nix
-{
-  inputs.nixbackup.url = "github:<you>/nixbackup";
-
-  outputs = { self, nixpkgs, nixbackup }: {
-    nixosConfigurations.myhost = nixpkgs.lib.nixosSystem {
-      modules = [
-        nixbackup.nixosModules.autobootstrap
-        {
-          nixbackup.autobootstrap = {
-            enable = true;
-
-            # REQUIRED: the pool/root dataset scanned for plan roots.
-            sourcePool = "tank";
-
-            # Optional; shown here are the defaults:
-            # enabledProperty = "org.nixbackup:enabled";
-            # destinationProperty = "org.nixbackup:destination";
-            # excludePatterns = [ ];
-            # interval = "1d";
-            # timeoutSec = "2h";
-          };
-        }
-      ];
-    };
-  };
-}
-```
-
-Your replication tool's own configuration (or a small companion `zfs set`)
-needs to stamp `org.nixbackup:enabled=on` and
-`org.nixbackup:destination=<dest dataset>` on each plan-root source dataset
-— that pair of properties is the entire runtime contract this module reads.
-
-### monitor: ground-truth freshness, pushed to your monitoring stack
-
-```nix
-{
-  inputs.nixbackup.url = "github:<you>/nixbackup";
-
-  outputs = { self, nixpkgs, nixbackup }: {
-    nixosConfigurations.myhost = nixpkgs.lib.nixosSystem {
-      modules = [
-        nixbackup.nixosModules.monitor
-        {
           nixbackup.monitor = {
             enable = true;
-
-            # REQUIRED: your push-style monitoring endpoint. Each result is
-            # POSTed to <pushUrl>/<group>_<name><pushUrlSuffix>?success=…
-            pushUrl = "https://monitor.example/push";
-
-            # Optional; shown here are the defaults:
-            # group = "backups";
-            # tokenFile = null;   # e.g. "/run/secrets/monitor-push-token"
-            # interval = "6h";
-            # pushUrlSuffix = ""; # e.g. "/external" for an endpoint shaped
-            #                     # <base>/<key>/external?success=…
-
-            targets = {
-              # A flat tree of received btrfs snapshot subvolumes.
-              offsite-pull = {
-                kind = "btrfs-received";
-                paths = [ "/mnt/backup-received" ];
-                maxAgeHours = 30;
-              };
-
-              # Per-leaf ZFS snapshot freshness, MIN-reduced.
-              database-mirror = {
-                kind = "zfs-leaves";
-                paths = [ "tank/backups/dbs/postgres" "tank/backups/dbs/mysql" ];
-                maxAgeHours = 30;
-              };
-
-              # Ground-truth replication-plan discovery + structural diff.
-              pool-mirror = {
-                kind = "zfs-dynamic";
-                scanRoot = "tank";
-                # Optional: explicitly accepted historical replicas. Any
-                # other destination-only dataset turns this target red and
-                # is named in the error.
-                retainedDestinationPatterns = [ "tank/backups/dbs/retired-app" ];
-                cadence = {
-                  weekdays = [ "Mon" "Tue" "Wed" "Thu" "Fri" ];
-                  atHour = 3;
-                  slackHours = 7;
-                };
-              };
-            };
-
-            journalChecks = {
-              replication-errors = {
-                unit = "my-backup.service";
-                patterns = [ "cannot send" "cannot receive" "does not exist or is offline" ];
-                since = { atHour = 3; slackHours = 7; };
-                excludeDestinationsOf = "pool-mirror";
-              };
+            pushUrl = "https://monitor.example.org/push";
+            targets.database-mirror = {
+              kind = "zfs-leaves";
+              paths = [ "tank/backups/dbs/postgres" ];
+              maxAgeHours = 30;
             };
           };
         }
@@ -346,129 +353,136 @@ needs to stamp `org.nixbackup:enabled=on` and
 }
 ```
 
-### btrbkPush: push btrfs snapshots to a receiver you control
+A system-manager host uses the module from `systemManagerModules`:
 
 ```nix
-{
-  inputs.nixbackup.url = "github:<you>/nixbackup";
-
-  outputs = { self, nixpkgs, nixbackup }: {
-    nixosConfigurations.source-host = nixpkgs.lib.nixosSystem {
-      modules = [
-        nixbackup.nixosModules.btrbkPush
-        {
-          nixbackup.btrbkPush = {
-            enable = true;
-
-            # REQUIRED: the one fact this module cannot guess.
-            targetHost = "backup-receiver.example.org";
-            targetPath = "/mnt/btrbackup/source-host";
-            sshIdentityFile = "/etc/ssh/nixbackup_btrbk_push_ed25519";
-            sourceVolume = "/data";
-            snapshotDir = "/data/snapshots";
-            subvolumes = [ "data" ];
-
-            # REQUIRED: this repo has no opinion on your retention policy.
-            snapshotPreserve = "24h 7d 4w";
-            targetPreserve = "14d 8w 12m";
-          };
-        }
-      ];
-    };
-  };
-}
+nixbackup.systemManagerModules.snapperBackup
 ```
 
-### localSnapshots + btrbkPull: pull-based pair for a less-trusted source
-
-On the **less-trusted** host (holds zero outbound credentials):
+A `filesPull` job:
 
 ```nix
-nixbackup.localSnapshots = {
-  enable = true;
-  source = "/data/hot";
-  snapshotDir = "/data/snapshots/hot";
-  retain = 48; # must outlive the gap between pulls — see the module's own header
+nixbackup.filesPull.jobs.box = {
+  remote = "root@192.0.2.10";
+  root = "/data";
+  paths = [ "system/conf/ssh/ssh_host_ed25519_key" ];
+  destination = "/tank/backups/files/box";
 };
 ```
 
-On the **receiving** host (reaches out, reads only):
+More complete examples are in [`examples/configuration.nix`](examples/configuration.nix)
+(destinations, autobootstrap and monitor on one host) and
+[`examples/host/configuration.nix`](examples/host/configuration.nix) (the
+configuration every check evaluates). [`examples/app-backups.nix`](examples/app-backups.nix)
+is the input to `lib.appBackups` used by `examples/host/configuration.nix`.
 
-```nix
-nixbackup.btrbkPull = {
-  enable = true;
-  remoteHost = "203.0.113.5"; # the less-trusted host above
-  remoteSnapshotDir = "/data/snapshots/hot"; # must match its localSnapshots.snapshotDir
-  targetPath = "/mnt/btrfs-backup/source-host";
-  sshIdentityFile = "/root/.ssh/id_nixbackup_pull"; # dedicated to this pull, nothing shared
-  retainDays = 14;
-};
+## Library functions
+
+### `lib.tree` — `lib/tree.nix`
+
+Plain-builtins helpers for the backup tree shape
+`<root>/<mechanism>/<machine>/<path below the source's pool or anchor>`.
+
+| function | purpose |
+|---|---|
+| `masterPath ds` | The path of a dataset below its pool (`"tank/apps/db"` to `"apps/db"`); a pool alone throws. |
+| `mirror { root, machine, dataset, mechanism ? "streams/zfs" }` | Derives a mirror destination. |
+| `copy { root, machine, path, mechanism ? "files" }` | Derives a file-copy destination. |
+| `violations { root, mechanisms, machines, datasets, allowWritable ? [ ] }` | Returns the rule violations in a dataset catalog as a list of messages; empty means sound. |
+
+### `lib.appBackups` — `lib/app-backups.nix`
+
+`nixbackup.lib.appBackups { inherit lib; } { apps; site; }` turns one declared
+list of apps into the generated objects and module inputs. See
+[`examples/app-backups.nix`](examples/app-backups.nix) for the input shape.
+
+| output | contents |
+|---|---|
+| `apps` | The normalized app list. |
+| `source.files` | Generated source-side Kubernetes objects per keyed app with volumes. |
+| `source.readers` | Generated gateway reader objects per slot. |
+| `receiver.objects` | Generated receiver-side Kubernetes objects. |
+| `secretsSync` | Secrets-sync entries. |
+| `verifyItems` | Verification items. |
+| `markdown` | A generated documentation table. |
+| `host` | `buckets`, `files`, `streams` and `streamPrefixes` for `nixbackup.appReceiver`. |
+| `senders` | Streams for the sender nodes (`nixbackup.zvolPush`). |
+| `any` | Whether any app is keyed or live. |
+
+### `lib.appBackupImage` — `pkgs/app-backup-image.nix`
+
+`nixbackup.lib.appBackupImage { inherit pkgs; }` (optionally `name`) builds a
+layered image containing rsync, an ssh client, sqlite, and the tools used by
+the file-push script. The default image name is defined in
+`pkgs/app-backup-image.nix`.
+
+## Checks and tests
+
+`checks` is generated for `x86_64-linux` and `aarch64-linux`. Each check is a
+derivation or an evaluation assertion; several extract generated shell from the
+modules and execute it against mocks. The complete set:
+
+| check | what it verifies |
+|---|---|
+| `tree-rule` | `lib.tree.mirror` and `lib.tree.copy` derive the expected paths, `masterPath` refuses a pool, and `violations` returns exactly the expected list for a fixture catalog. |
+| `files-pull-verifies` | A `filesPull` job builds a timer; its script compares remote `sha256sum` output with the copy, pins `StrictHostKeyChecking=yes`, uses `set -euo pipefail`, and a `..` path fails the build. |
+| `modules-evaluate` | All `nixosModules` plus `modules/snapper-backup.nix` evaluate together on `examples/host/configuration.nix`. |
+| `interval-timers-rearm-after-activation` | The monitor, destinations and autobootstrap timers seed `OnActiveSec`, use `OnUnitActiveSec`, and carry no `OnBootSec` or `Persistent`. |
+| `appbackups-zfs-door-stays-in-its-subtree` | Executes `scripts/app-backups/recv-zfs.py` against a stand-in `zfs`: in-subtree commands run, out-of-subtree and mutating commands are refused, receives are unmounted and stamped. |
+| `appbackups-verify-s3` | Executes `scripts/app-backups/verify.sh`: an empty bucket listing verifies, a copy without a listed object fails, and a missing listing fails. |
+| `appbackups-lib-generates` | `lib.appBackups` on `examples/app-backups.nix` generates the expected push job, rsync filters, pull, secrets entries, receiver dataset and verify item; invalid bucket/store combinations are refused. |
+| `destinations-enforce-invariants` | The generated destinations script sets `canmount=noauto` and `readonly=on`, uses `-s local` at least twice, and unmounts an already-mounted dataset. |
+| `monitor-min-reduces-freshness` | Every snapshot listing is `-d 1`, freshness reduces with `-lt "$oldest"`, the push URL composes as `<base>/<key><suffix>?…`, the caller's suffix is verbatim, and cadence weekdays are one quoted argument with zero-padded hour and minute at both call sites. |
+| `monitor-dynamic-classifies-destination-only-replicas` | Executes the extracted `zfs-dynamic` scan with a mock `zfs`: freshness comes only from the current source-derived leaf, an unknown destination-only replica is named, and a retained one is accepted. |
+| `monitor-dynamic-survives-a-source-without-a-destination` | Executes the same scan under `set -e`: a missing destination is a `missing-on-dest`/`no-snapshot` finding and the scan continues. |
+| `monitor-one-rows-abort-is-isolated` | Executes the whole monitor script with mocks: an aborted row is published as a failure, the next row still runs, the script exits 0, and an unreachable endpoint does not end it. |
+| `monitor-journal-row-judges-the-last-run` | Executes the script with mocked `systemctl`/`journalctl`: a clean latest run is green, an error in the latest run is red, PID-1 lines are red, a running unit publishes nothing while clean and red on errors, and an absent invocation falls back to the cadence window. |
+| `monitor-cadence-resolves-to-the-last-expected-run` | Executes the date helpers: a weekend resolves to Friday, a pre-run evaluation to the previous run, a post-run evaluation to today, and the run minute itself to today. |
+| `monitor-journal-filter-suppresses-only-accepted-failures` | Checks the generated script is valid shell and executes the extracted filter `awk` against fixtures covering accepted groups, unaccepted details, truncated groups, sibling paths, PID reuse and unquoted paths. |
+| `btrbkpush-passes-through-caller-policy-verbatim` | The example host's `snapshot_preserve`, `target_preserve`, `incremental`, `send_compressed_data` and `target_preserve_min` reach `services.btrbk.instances.nixbackup.settings` unchanged. |
+| `localsnapshots-retain-is-wired` | The generated script retires past the caller's `retain` (48 in the example) and creates read-only snapshots (`-r`). |
+| `btrbkpull-preserves-newest-and-falls-back-to-full-send` | The newest received snapshot is never a retention candidate, the script falls back to a full send without a shared parent, and it uses `--compressed-data` at least twice. |
+| `btrbkpull-requires-remotehost` | Omitting `remoteHost` fails the build; supplying it succeeds. |
+| `localsnapshots-requires-source-and-snapshotdir` | Omitting `source` or `snapshotDir` fails the build; supplying them succeeds. |
+| `snapperbackup-requires-target-options` | Omitting `targetHost`, `targetPathPrefix` or `sshIdentityFile` fails the build; supplying them succeeds. |
+| `snapperbackup-distro-gates-the-template-package` | `distro = "arch"` yields `[ ]`, `"cachyos"` yields `["cachyos-snapper-support"]`, and a typo is rejected. |
+| `snapperbackup-dropin-clears-before-setting-oncalendar` | The timer drop-in contains an empty `OnCalendar=` before the declared `OnCalendar=` value, in that order. |
+| `snapperbackup-json-composes-target-path` | The rendered JSON composes `target-path` as `targetPathPrefix/targetSubvolume`, sets `ssh-host`, and emits `target-<tool>-bin` keys without a doubled `-bin-bin` suffix. |
+
+The checks inspect or execute generated units; they do not create a ZFS pool, a
+BTRFS filesystem, or a container, and do not receive a real stream.
+
+Run them with:
+
+```sh
+nix flake check
 ```
 
-### mailExport: a portable copy of a mail server
+CI runs the same checks through `.ci/run-cached.sh`, which selects checks
+through `.ci/ccid.toml` and reuses cached results. `.forgejo/workflows/ci.yml`
+runs the `native,list` selection; `.forgejo/workflows/heavy.yml` runs
+`all-systems` manually. The `formatter` output is `nixfmt-rfc-style`.
 
-`nixbackup.mailExport` mirrors every mailbox into Maildir (mbsync) and every
-calendar and address book into `.ics` / `.vcf` files (vdirsyncer), so the data
-can be opened with any mail program or imported into any calendar without the
-server. A daily job pulls only what changed (IMAP UID state, DAV etags) into
-`current/`; once a month a second job downloads everything again into a new,
-independent `full/<YYYY-MM>/` directory. History is the job of the ZFS
-snapshots of the dataset behind `rootDir`; the module never deletes upstream
-deletions from `current/` and prunes full copies only when `fullKeep` is set.
-One export identity (`loginTemplate = "@ACCOUNT@%exporter"` on a server with an
-impersonation permission) or one password per account is supported. Success is
-two stamp files (`state/stamp-daily`, `state/stamp-full`) for
-`nixbackup.monitor` targets of kind `stampfile`.
+## Repository layout
 
-```nix
-nixbackup.mailExport = {
-  enable = true;
-  rootDir = "/mnt/files-backup/mail";
-  imap.host = "imap.example.org";
-  dav.baseUrl = "https://mail.example.org/dav/";
-  loginTemplate = "@ACCOUNT@%exporter";
-  passwordFile = "/run/secrets/mail-export-password";
-  accounts = { alice = { }; team.dav = false; };
-};
-```
+| path | contents |
+|---|---|
+| `modules/` | the NixOS modules and `snapper-backup.nix` |
+| `lib/` | `tree.nix` and `app-backups.nix` |
+| `pkgs/` | `app-backup-image.nix` |
+| `scripts/app-backups/` | receiver, pull, push and verification scripts used by `lib.appBackups` and the app modules |
+| `examples/` | example configurations and the `lib.appBackups` input |
+| `studies/` | background notes, including `phantom-write-footgun.md` |
+| `.ci/`, `.forgejo/` | CI selection and workflows |
+| `site/` | static project page |
+| `checks` (flake output) | the checks described above |
 
-## Full example
+## Integration with sibling repositories
 
-See [`examples/configuration.nix`](examples/configuration.nix) for a
-complete, generic flake wiring the three ZFS-focused modules together on one
-host, and [`examples/host/configuration.nix`](examples/host/configuration.nix)
-for all six (the composed system every check in this flake runs against).
-
-## Roadmap
-
-- [x] Receive-destination invariant enforcement — `modules/destinations.nix`
-- [x] Runtime-discovered auto-bootstrap — `modules/autobootstrap.nix`
-- [x] Ground-truth freshness/integrity monitor — `modules/monitor.nix`
-- [x] btrfs push replication (front end over `services.btrbk`) — `modules/btrbk-push.nix`
-- [x] btrfs pull replication pair — `modules/local-snapshots.nix` + `modules/btrbk-pull.nix`
-
-Future work:
-
-- [ ] Run against a second, independent real ZFS pool (not just module
-      evaluation)
-- [ ] Run the btrfs pair against a second, independent real btrfs deployment
-- [ ] A `lib` helper for stamping the `org.nixbackup:*` properties this repo
-      reads, so a consumer doesn't have to hand-write the `zfs set` calls
-- [ ] Full documentation of the cadence/`journalChecks` interaction beyond
-      the inline option docs
-
-## Related projects
-
-`nixbackup` is one of several independent, narrowly-scoped NixOS/Nix
-projects. [nixstorage](https://github.com/corbet-nix/nixstorage-corbet-ch)
-is the sibling that owns dataset SHAPE/delivery/ownership and idle-/RAM-/
-temperature-gated scrub scheduling — this repo starts where a dataset already
-exists and is already shaped; [nixpower](https://github.com/corbet-nix/nixpower-corbet-ch)
-owns the host's power stance, including the ATA standby timers that spin the
-disks backing any of these datasets down when idle. [nixvps](https://github.com/corbet-nix/nixvps-corbet-ch)
-does the same "hard-won discipline as reusable modules" pattern for tiny
-cloud VMs; [nixram](https://github.com/corbet-nix/nixram-corbet-ch) handles
-memory-pressure tuning. Use them together or separately.
+This repository takes no `nix*` sibling repository as a flake input; its only
+input is `nixpkgs`. No sibling `nix*` repository's `flake.nix` lists this
+repository as an input. The modules are self-contained and are consumed by
+including them as a flake input in the consuming configuration.
 
 ## Licence
 
