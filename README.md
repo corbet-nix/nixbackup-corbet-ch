@@ -403,10 +403,13 @@ Mirrors IMAP mailboxes to Maildir with mbsync and CalDAV/CardDAV collections to
 monthly full copy. Success is two stamp files (`state/stamp-daily`,
 `state/stamp-full`) suitable for `monitor` targets of kind `stampfile`.
 
-Every mailbox the login can list is mirrored (`Patterns *`), including folders of
-other accounts that the server shares with the login and lists under its shared
-namespace; containers marked `\NoSelect` are skipped. Calendar and address-book
-collections are those below each account's DAV homes.
+Every mailbox the login can list is mirrored (`Patterns *`) except those matched
+by `imap.excludeMailboxes`; containers marked `\NoSelect` are skipped. Folders
+other accounts share with the login are included unless excluded there: with one
+account entry per account (typically a master user logging in on behalf of each),
+exclude the shared namespace so every folder lands once, under its owner.
+Calendar and address-book collections are those below each account's own DAV
+homes (the configured home URL, not the other homes a server may list).
 
 | option | type | default | purpose |
 |---|---|---|---|
@@ -417,11 +420,13 @@ collections are those below each account's DAV homes.
 | `nixbackup.mailExport.group` | string | `"mailexport"` | Group of that user. |
 | `nixbackup.mailExport.imap.host` | string | required (no default) | IMAP server (implicit TLS). |
 | `nixbackup.mailExport.imap.port` | port | `993` | IMAPS port. |
+| `nixbackup.mailExport.imap.excludeMailboxes` | list of string | `[ ]` | IMAP patterns of mailboxes not to mirror; with one tree per account, exclude the namespace of folders other accounts share with the login, so each folder is exported once, under its owner. |
 | `nixbackup.mailExport.imap.pipelineDepth` | null or positive int | `null` | mbsync `PipelineDepth`; null keeps isync's default (unlimited). `1` sends one command at a time, for servers that mishandle pipelined commands. |
 | `nixbackup.mailExport.dav.baseUrl` | string | required (no default) | CalDAV/CardDAV base URL with a trailing slash. |
 | `nixbackup.mailExport.dav.calendarPath` | string | `"cal/@ACCOUNT@/"` | Calendar home relative to `baseUrl`. |
 | `nixbackup.mailExport.dav.contactPath` | string | `"card/@ACCOUNT@/"` | Address-book home relative to `baseUrl`. |
-| `nixbackup.mailExport.loginTemplate` | string | `"@ACCOUNT@"` | Login string; `@ACCOUNT@` becomes the account name. |
+| `nixbackup.mailExport.loginTemplate` | string | `"@ACCOUNT@"` | Login string; `@ACCOUNT@` becomes the account name, `@MASTER@` the content of `masterUserFile` (e.g. `"@ACCOUNT@%@MASTER@"`). |
+| `nixbackup.mailExport.masterUserFile` | null or path | `null` | File with the name of the user that logs in on behalf of each account; read at run time through a systemd credential. |
 | `nixbackup.mailExport.passwordFile` | null or path | `null` | Shared password file, read through a systemd credential. |
 | `nixbackup.mailExport.accounts` | attrs of account submodule | `{ }` | Accounts to export, keyed by account name. |
 | `nixbackup.mailExport.dailyAt` | string | `"01:40"` | `OnCalendar=` of the incremental job. |

@@ -172,8 +172,10 @@ in
     imap.host = "imap.example.org";
     imap.pipelineDepth = 1; # one command at a time, for servers that mishandle pipelined commands
     dav.baseUrl = "https://mail.example.org/dav/";
-    loginTemplate = "@ACCOUNT@%mailexport";
+    loginTemplate = "@ACCOUNT@%@MASTER@"; # the master user logs in on behalf of each account
+    masterUserFile = "/run/secrets/mail-export-master-user";
     passwordFile = "/run/secrets/mail-export-password";
+    imap.excludeMailboxes = [ "Shared Folders" "Shared Folders/*" ]; # every folder once, under its owner
     accounts = {
       alice = { };
       team = { dav = false; };
