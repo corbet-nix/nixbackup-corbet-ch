@@ -1677,6 +1677,13 @@
                 mbsync -c mbsyncrc src > mbsync.log 2>&1 || true
                 if grep -q "is not recognized\|Unknown\|unknown" mbsync.log; then echo "FAIL - isync refuses the generated mbsyncrc:" >&2; cat mbsync.log >&2; exit 1; fi
                 grep -q "Cannot connect\|No working address" mbsync.log || { echo "FAIL - isync did not get as far as connecting:" >&2; cat mbsync.log >&2; exit 1; }
+                # the login of the example host is "@ACCOUNT@%@MASTER@": the script fills @MASTER@ from the credential at run time
+                line=$(grep -F 'login=''${login//@MASTER@/' "$scriptPath") || { echo "FAIL - the script does not fill @MASTER@" >&2; exit 1; }
+                mkdir -p cred; printf 'boss' > cred/master-user
+                got=$(CREDENTIALS_DIRECTORY=$PWD/cred bash -c 'login="alice@example.org%@MASTER@"; '"$line"'; printf %s "$login"')
+                [ "$got" = "alice@example.org%boss" ] || { echo "FAIL - @MASTER@ became '$got'" >&2; exit 1; }
+                echo "ok   - @MASTER@ is filled from the master-user credential at run time"
+                grep -q '^Patterns \* !"Shared Folders" !"Shared Folders/\*"$' mbsyncrc || { echo "FAIL - imap.excludeMailboxes is not in Patterns:" >&2; cat mbsyncrc >&2; exit 1; }
                 grep -qx "PipelineDepth 1" mbsyncrc || { echo "FAIL - imap.pipelineDepth = 1 is not in the IMAPAccount section:" >&2; cat mbsyncrc >&2; exit 1; }
                 echo "ok   - isync accepts the generated mbsyncrc, PipelineDepth included"
 
@@ -1717,7 +1724,8 @@
           #     mbsyncrc runs through the real isync with its IMAP side replaced by a Maildir directory that plays the server (so no
           #     network): the server expunges one message, only flags another as deleted, expunges a folder's messages and then removes
           #     the folder. Mirror: the expunged message and the emptied folder are gone here, the flagged message stays with its flag.
-          #     Keep (the default): everything stays, and a folder removed upstream is a warning, never a failed job.
+          #     Keep (the default): everything stays, and a folder removed upstream is a warning, never a failed job. In both, a folder
+          #     matched by `imap.excludeMailboxes` (another account's folder shared with the login) is never copied.
           mail-export-deletions =
             let
               variant =
@@ -1735,6 +1743,7 @@
                         dav.baseUrl = "https://mail.example.org/dav/";
                         passwordFile = "/run/secrets/mail-export-password";
                         accounts.alice = { };
+                        imap.excludeMailboxes = [ "Shared Folders" "Shared Folders/*" ];
                         mirrorDeletions = mirror;
                       };
                     }
@@ -1764,8 +1773,11 @@
                   mkdir -p out/Maildir
                   sync() { mbsync -c rc2 src > sync.log 2>&1 || { cat sync.log >&2; fail "$name: mbsync exited non-zero"; }; }
                   mkmsg far/INBOX m1; mkmsg far/INBOX m2; mkmsg far/INBOX m3; mkmsg far/Sub s1; mkmsg far/Gone g1
+                  # a folder another account shares with this login (imap.excludeMailboxes): exported under its owner, never here
+                  mkmsg "far/Shared Folders/bob/INBOX" b1
                   sync
-                  [ "$(find out/Maildir -path '*/cur/*' -type f | wc -l)" = 5 ] || fail "$name: the first sync did not copy the five messages"
+                  [ "$(find out/Maildir -path '*/cur/*' -type f | wc -l)" = 5 ] || fail "$name: the first sync did not copy exactly the five messages of the login's own folders"
+                  [ ! -e "out/Maildir/Shared Folders" ] || fail "$name: an excluded shared folder was mirrored"
                   # the server: expunges m2, flags m3 as deleted without expunging it, expunges the messages of folder Gone
                   rm far/INBOX/cur/*m2*
                   f3=$(ls far/INBOX/cur/*m3*); mv "$f3" "$(echo "$f3" | sed 's/:2,.*/:2,ST/')"

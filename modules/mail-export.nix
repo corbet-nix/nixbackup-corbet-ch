@@ -37,13 +37,16 @@
 # Tuesday is still here. The module never snapshots and never prunes snapshots.
 # It prunes monthly full copies only if `fullKeep` is set (default: unset, keep all).
 #
-# Credentials: ONE export identity is the intended shape (an account with the
-# server's "act on behalf of another user" permission and nothing else), used as
-# `loginTemplate`, e.g. "@ACCOUNT@%mailexport" for Stalwart. Its password is read
-# from `passwordFile` through systemd LoadCredential, so the file may be root-only
-# and the job still runs as an unprivileged user. An account may override the
-# login and the password file when a server has no such identity (per-account
-# app passwords).
+# Credentials: ONE export identity is the intended shape (a user with the
+# server's "act on behalf of another user" permission), used as `loginTemplate`,
+# e.g. "@ACCOUNT@%mailexport" for Stalwart, or "@ACCOUNT@%@MASTER@" with the
+# master's name read at run time from `masterUserFile`. Its password is read from
+# `passwordFile` through systemd LoadCredential, so the files may be root-only and
+# the job still runs as an unprivileged user. Each account is exported into its
+# own tree; `imap.excludeMailboxes` keeps folders that other accounts share with
+# the login out of it, so every folder is exported once, under its owner. An
+# account may override the login and the password file when a server has no such
+# identity (per-account app passwords).
 #
 # Success is proven, not assumed: the stamp files hold a bare epoch and are
 # written only after EVERY account finished clean. Point nixbackup.monitor at
@@ -121,6 +124,7 @@ let
   # credentials handed to the unit: the shared file and every per-account override
   credentialFiles =
     lib.optional (cfg.passwordFile != null) "pw-shared:${toString cfg.passwordFile}"
+    ++ lib.optional (cfg.masterUserFile != null) "master-user:${toString cfg.masterUserFile}"
     ++ lib.concatLists (
       lib.mapAttrsToList (
         name: a: lib.optional (a.passwordFile != null) "pw-${name}:${toString a.passwordFile}"
@@ -173,6 +177,10 @@ let
         local out="$dest/$dir" cred
         # the credential name is what LoadCredential called the file
         cred="$CREDENTIALS_DIRECTORY/$(credname "$pwfile")"
+        # @MASTER@: the impersonating user, read at run time (masterUserFile), so its name stays out of the store
+        if [[ $login == *@MASTER@* ]]; then
+          login=''${login//@MASTER@/$(cat "$CREDENTIALS_DIRECTORY/master-user")}
+        fi
         mkdir -p "$out"
 
         if [ "$mail" = 1 ]; then
@@ -198,7 +206,7 @@ let
       Channel src
       Far :src-remote:
       Near :src-local:
-      Patterns *
+      Patterns *${lib.concatMapStrings (p: " !\"${p}\"") cfg.imap.excludeMailboxes}
       Create Near
       Remove Near
       ${if cfg.mirrorDeletions then "ExpungeSolo Near" else "Expunge None"}
@@ -366,6 +374,20 @@ in
     };
 
     imap = {
+      excludeMailboxes = lib.mkOption {
+        type = lib.types.listOf (lib.types.strMatching "[^\"]+");
+        default = [ ];
+        example = [
+          "Shared Folders"
+          "Shared Folders/*"
+        ];
+        description = ''
+          IMAP patterns of mailboxes NOT to mirror (`*` matches anything, `%` anything up to the next
+          hierarchy delimiter). Every other mailbox the login can list is mirrored. With one tree per
+          account, exclude the server's namespace of folders shared by other accounts, so that a shared
+          folder is exported once, under its owner, and not again under every account it is shared with.
+        '';
+      };
       host = lib.mkOption {
         type = lib.types.str;
         example = "imap.example.org";
@@ -406,11 +428,22 @@ in
       };
     };
 
+    masterUserFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.path;
+      default = null;
+      example = "/run/secrets/mail-export-master-user";
+      description = ''
+        File with the name of the master user that logs in on behalf of each account. Its content replaces
+        @MASTER@ in `loginTemplate` and in per-account logins at run time (read through a systemd
+        credential), e.g. `loginTemplate = "@ACCOUNT@%@MASTER@"` for a server with `account%master` logins.
+      '';
+    };
+
     loginTemplate = lib.mkOption {
       type = lib.types.str;
       default = "@ACCOUNT@";
       example = "@ACCOUNT@%mailexport";
-      description = "Login string; @ACCOUNT@ becomes the account name. For a server with an impersonation identity this is the account followed by the identity.";
+      description = "Login string; @ACCOUNT@ becomes the account name, @MASTER@ the content of `masterUserFile`. For a server with an impersonation identity this is the account followed by the identity, e.g. \"@ACCOUNT@%@MASTER@\".";
     };
 
     passwordFile = lib.mkOption {
@@ -494,6 +527,14 @@ in
 
 
     assertions = [
+      {
+        assertion =
+          cfg.masterUserFile != null
+          || !lib.any (l: lib.hasInfix "@MASTER@" l) (
+            [ cfg.loginTemplate ] ++ lib.concatMap (a: lib.optional (a.login != null) a.login) (lib.attrValues cfg.accounts)
+          );
+        message = "nixbackup.mailExport: a login uses @MASTER@ but masterUserFile is not set";
+      }
       {
         assertion = cfg.accounts != { };
         message = "nixbackup.mailExport: no accounts configured";
