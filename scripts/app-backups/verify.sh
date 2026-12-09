@@ -3,7 +3,8 @@
 # verify.sh <items.json> <state-dir> — the verification of lib.appBackups on the receiver (nixosModules.appReceiver), started by
 # the arrival of a night's set (a path unit on <state-dir>/arrived), at idle CPU and IO priority (the unit's settings).
 # For every item whose arrival stamp is newer than its last verdict:
-#   s3      the copy holds exactly the objects of the source listing the pull wrote (path and size), nothing missing, nothing extra;
+#   s3      the copy holds every object the source held unchanged before and after the sync (path and size; pull.sh lists twice) and
+#           nothing that neither listing held;
 #   files   per tree, the regular files and their total size equal the sender's statistics of this transfer (rsync --stats), plus
 #           the consistent database copies; every database copy passes `PRAGMA integrity_check` here, read-only;
 #   stream  the newest received snapshot is cloned (volmode=dev, read-only), its filesystem (probed as a filesystem: a DRBD backing volume
@@ -21,16 +22,24 @@ pass() { date +%s >"$verified/.$1.tmp" && mv -f "$verified/.$1.tmp" "$verified/$
 fail() { date +%s >"$failed/$1"; echo "verify $1: FAILED: $2" >&2; bad=1; }
 
 verify_s3() { # id dir
-  local id=$1 dir=$2 tmp
+  local id=$1 dir=$2 tmp miss extra
   # an EMPTY listing is a valid one (a bucket that holds nothing yet); only a missing listing means the pull never finished
   [ -e "$dir/.app-backup/source.tsv" ] || { fail "$id" "no source listing"; return; }
   tmp=$(mktemp -d)
-  LC_ALL=C sort "$dir/.app-backup/source.tsv" >"$tmp/src"
+  LC_ALL=C sort "$dir/.app-backup/source.tsv" >"$tmp/after"
+  # the listing before the sync (pull.sh): without it (a pull of an older version) both listings are the one after
+  if [ -e "$dir/.app-backup/source.before.tsv" ]; then LC_ALL=C sort "$dir/.app-backup/source.before.tsv" >"$tmp/before"; else cp "$tmp/after" "$tmp/before"; fi
   (cd "$dir" && find . -path ./.app-backup -prune -o -type f -printf '%P\t%s\n') | LC_ALL=C sort >"$tmp/have"
-  if cmp -s "$tmp/src" "$tmp/have"; then
-    pass "$id" "$(wc -l <"$tmp/src") objects"
+  # must: what the source held, unchanged, before AND after the sync (path and size); may: what either listing held. An object added,
+  # removed or rewritten during the sync is in only one listing and may be present or absent; anything else missing or extra fails.
+  LC_ALL=C comm -12 "$tmp/before" "$tmp/after" >"$tmp/must"
+  LC_ALL=C sort -u "$tmp/before" "$tmp/after" >"$tmp/may"
+  miss=$(LC_ALL=C comm -23 "$tmp/must" "$tmp/have" | wc -l)
+  extra=$(LC_ALL=C comm -13 "$tmp/may" "$tmp/have" | wc -l)
+  if [ "$miss" = 0 ] && [ "$extra" = 0 ]; then
+    pass "$id" "$(wc -l <"$tmp/have") objects, $(LC_ALL=C comm -3 "$tmp/before" "$tmp/after" | wc -l) changed during the sync"
   else
-    fail "$id" "copy and source listing differ: $(LC_ALL=C comm -23 "$tmp/src" "$tmp/have" | wc -l) missing or changed, $(LC_ALL=C comm -13 "$tmp/src" "$tmp/have" | wc -l) extra"
+    fail "$id" "copy and source listings differ: $miss missing or changed, $extra not in either listing"
   fi
   rm -rf "$tmp"
 }
