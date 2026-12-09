@@ -407,7 +407,7 @@
                       destination = "/nonexistent/copy";
                       requireMountpoint = false;
                       vfsCache = "/nonexistent/cache";
-                      vfsCacheRemote = "MEDIA";
+                      vfsCacheRemote = "media";
                       # the build user of the check's sandbox: the seed step hands its files to the job's user and group
                       user = "nixbld";
                       group = "nixbld";
@@ -477,10 +477,10 @@
                 rs = [{"Pos": 0, "Size": size}] if ranges == "full" else [{"Pos": 0, "Size": size // 2}]
                 meta = {"ModTime": t, "ATime": t, "Size": size, "Rs": rs, "Fingerprint": f"{size},{go}", "Dirty": dirty == "dirty"}
                 for top in ("vfs", "vfsMeta"):
-                    os.makedirs(os.path.join(root, "cache", top, "MEDIA", os.path.dirname(rel)), exist_ok=True)
-                with open(os.path.join(root, "cache", "vfsMeta", "MEDIA", rel), "w") as f:
+                    os.makedirs(os.path.join(root, "cache", top, "media", os.path.dirname(rel)), exist_ok=True)
+                with open(os.path.join(root, "cache", "vfsMeta", "media", rel), "w") as f:
                     json.dump(meta, f, indent="\t")
-                data = os.path.join(root, "cache", "vfs", "MEDIA", rel)
+                data = os.path.join(root, "cache", "vfs", "media", rel)
                 shutil.copyfile(os.path.join(root, "plain", rel), data)
                 if corrupt:
                     with open(data, "r+b") as f:
@@ -491,8 +491,8 @@
                 cache recordings/take-2.mp4 dirty full
                 cache recordings/take-3.mp4 clean half
                 cache recordings/take-4.mp4 clean full corrupt
-                # a stale directory of an earlier remote beside the mount's: only the named one (MEDIA) is read
-                mkdir -p cache/vfsMeta/OLD cache/vfs/OLD
+                # a stale directory of an earlier remote beside the mount's: only the named one (media) is read; an environment-defined remote's media{x1Y2z} is never matched
+                mkdir -p 'cache/vfsMeta/media{x1Y2z}' 'cache/vfs/media{x1Y2z}'
 
                 sed "s|/nonexistent/copy|$PWD/copy|g; s|/nonexistent/cache|$PWD/cache|g" "$job" > job.sh
                 sed "s|/nonexistent/copy|$PWD/copy|g; s|/nonexistent/cache|$PWD/cache|g" "$seed" > seed.sh
@@ -516,8 +516,8 @@
                 echo "ok   - a complete, uploaded cache item is taken after its proof and not downloaded; dirty, partial and corrupted items are downloaded"
 
                 # 1b. without vfsCacheRemote, a cache holding two remote directories gives nothing (never a guess)
-                grep -q " MEDIA || {" seed.sh || fail "the seed step does not pass the remote name"
-                sed "s#$PWD/copy#$PWD/copy-unnamed#g; s# MEDIA || {# \"\" || {#" seed.sh > seed-unnamed.sh; mkdir copy-unnamed
+                grep -q " media || {" seed.sh || fail "the seed step does not pass the remote name"
+                sed "s#$PWD/copy#$PWD/copy-unnamed#g; s# media || {# \"\" || {#" seed.sh > seed-unnamed.sh; mkdir copy-unnamed
                 env -i HOME="$PWD" STATE_DIRECTORY="$PWD/state" ${pkgs.bash}/bin/bash seed-unnamed.sh > seed.log 2>&1 || { cat seed.log >&2; fail "the unnamed seed step failed"; }
                 grep -q 'not exactly one, and no remote is named; nothing staged' seed.log || { cat seed.log >&2; fail "an unnamed cache with two remote directories was read"; }
                 rm -r copy-unnamed

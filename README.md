@@ -267,7 +267,7 @@ Each `nixbackup.rcloneCopy.jobs.<name>`:
 | `...group` | string | required (no default) | Group the job runs as. |
 | `...schedule` | string | `"daily"` | systemd `OnCalendar=` of the run (`Persistent = true`). |
 | `...vfsCache` | null or string | `null` | `--cache-dir` of an rclone mount (`--vfs-cache-mode full` or `writes`) of the same crypt remote at its root. Complete, uploaded files are taken from it after a `cryptcheck` proof (step 0). Requires `crypt` (assertion). |
-| `...vfsCacheRemote` | null or string | `null` | The mounted remote's name, i.e. the mount's directory below `vfs/` and `vfsMeta/`. Null means the only directory below `vfsMeta/`; with several, nothing is taken from the cache. |
+| `...vfsCacheRemote` | null or string | `null` | The mounted remote's name, i.e. the mount's directory below `vfs/` and `vfsMeta/`. Null means the only directory below `vfsMeta/`; with several, nothing is taken from the cache. The mount must read this remote from a configuration file: rclone names a remote set by `RCLONE_CONFIG_<NAME>_*` variables `<name>{hash}`, and the hash changes with every freshly obscured password. |
 | `...allowEmptySource` | bool | `false` | Accept a bucket that lists no file while the copy holds files. |
 | `...package` | package | `pkgs.rclone` | rclone. |
 | `...transfers` | null or positive int | `null` | rclone `--transfers`; null keeps rclone's default. |

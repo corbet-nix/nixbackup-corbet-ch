@@ -14,7 +14,8 @@ vfsMeta/<remote>/<path> one JSON object per item:
   Dirty            true from the first local write until the upload has finished
 
 REMOTE names the mount's directory below vfs/ and vfsMeta/ (the mounted remote's name; the mount is of the remote's root, so
-its paths are the bucket's); without it there must be exactly one directory below vfsMeta/. An item is staged only when ALL of these
+its paths are the bucket's; a remote the mount took from RCLONE_CONFIG_<NAME>_* variables has a directory "<name>{hash}" instead,
+whose hash changes with every freshly obscured password, so such a mount cannot be named here); without it there must be exactly one directory below vfsMeta/. An item is staged only when ALL of these
 hold: the JSON parses;
 Dirty is false; Size > 0; Rs covers [0, Size) (never a sparse partial); the Fingerprint's size equals Size and its modtime
 parses; the data file is a regular file of Size bytes; DEST has nothing at that path; and the name needs no rclone encoding
@@ -207,7 +208,12 @@ def main():
     meta_root = os.path.join(meta_top, remote)
     data_root = os.path.join(cache_dir, "vfs", remote)
     if not os.path.isdir(meta_root):
-        log(f"{meta_root} does not exist (an empty cache); nothing staged")
+        suffixed = sorted(e for e in os.listdir(meta_top) if e.startswith(remote + "{")) if os.path.isdir(meta_top) else []
+        if suffixed:
+            log(f"{meta_root} does not exist, but {', '.join(suffixed)} do: the mount takes its remote from environment variables "
+                "(rclone then appends a hash of its settings to the name); nothing staged")
+        else:
+            log(f"{meta_root} does not exist (an empty cache); nothing staged")
         write_list()
         return 0
     stage_rel = os.path.relpath(stage, dest)

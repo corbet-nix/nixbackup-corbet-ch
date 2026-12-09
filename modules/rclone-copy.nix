@@ -194,10 +194,11 @@ let
       vfsCacheRemote = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        example = "MEDIA";
+        example = "media";
         description = ''
           The name of the mounted remote: the mount's directory inside `vfsCache` (below vfs/ and vfsMeta/; the mount is of the
-          remote's root, so its paths are the bucket's). Null = the only directory below vfsMeta/ (with several, nothing is taken
+          remote's root, so its paths are the bucket's). The mount must read that remote from a configuration file: rclone names a
+          remote set from RCLONE_CONFIG_<NAME>_* variables "<name>{hash}", and the hash changes whenever an obscured password does. Null = the only directory below vfsMeta/ (with several, nothing is taken
           from the cache).
         '';
       };
