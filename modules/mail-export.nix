@@ -170,6 +170,7 @@ let
 
         if [ "$mail" = 1 ]; then
           mkdir -p "$out/Maildir"
+          # isync ends a section at a blank line: without one, the whole file is read as the IMAPAccount section and mbsync refuses it
           cat > "$work/mbsyncrc" <<EOF
       IMAPAccount src
       Host ${cfg.imap.host}
@@ -177,12 +178,15 @@ let
       User $login
       PassCmd "cat $cred"
       TLSType IMAPS
+
       IMAPStore src-remote
       Account src
+
       MaildirStore src-local
       Path $out/Maildir/
       Inbox $out/Maildir/INBOX
       SubFolders Verbatim
+
       Channel src
       Far :src-remote:
       Near :src-local:
@@ -237,9 +241,11 @@ let
       path = "$out/contacts"
       fileext = ".vcf"
       EOF
-          # discover lists the server's collections (a new calendar appears here), sync copies them
-          { vdirsyncer -c "$work/vdirsyncer.conf" discover \
-              && vdirsyncer -c "$work/vdirsyncer.conf" sync; } </dev/null || failed="$failed $dir(dav)"
+          # discover lists the server's collections (a new calendar appears here), sync copies them. discover asks "Should vdirsyncer attempt to
+          # create it?" for every collection that has no local directory yet (every one on the first run): `yes` answers it; `|| true` keeps the
+          # SIGPIPE of `yes` out of pipefail, so the status of the pipeline is vdirsyncer's own
+          { { yes || true; } | vdirsyncer -c "$work/vdirsyncer.conf" discover \
+              && vdirsyncer -c "$work/vdirsyncer.conf" sync </dev/null; } || failed="$failed $dir(dav)"
         fi
       }
 
