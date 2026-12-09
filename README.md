@@ -218,9 +218,13 @@ A run:
 3. The file and byte counts of both sides, and of the files taken from the
    cache, go to the journal and to `/var/lib/nixbackup-rclone-copy/<name>/summary`.
 
-Steps 1 to 3 each list the bucket once with `--fast-list` (one recursive
-listing at 1000 keys per request): about `3 × ceil(objects / 1000)` list
-requests per run. Step 0 adds one HEAD and one ranged GET per staged file. The
+The job lists the bucket on every run, by design. Clients upload to the bucket
+directly, not through the host that runs the job, so the host does not see
+what arrived. S3 stores without bucket notifications send no event to wait for.
+A listing is then the only way to learn what is new. Steps 1 to 3 each list the
+bucket once with `--fast-list` (one recursive listing at 1000 keys per
+request): about `3 × ceil(objects / 1000)` list requests per run, and nothing
+else is listed. Step 0 adds one HEAD and one ranged GET per staged file. The
 verification processes (`cryptcheck`, `check`) run at idle CPU and IO priority;
 the copies run at the unit's normal priority.
 
