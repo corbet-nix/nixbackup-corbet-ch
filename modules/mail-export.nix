@@ -48,6 +48,11 @@
 # account may override the login and the password file when a server has no such
 # identity (per-account app passwords).
 #
+# The server is only read: mbsync syncs Pull only (BODY.PEEK, so not even \Seen changes) and
+# expunges and removes on the near side only; both DAV storages are `read_only`, so a local
+# change is never sent to it (a deleted local file comes back one run later). The login
+# needs read access only.
+#
 # Success is proven, not assumed: the stamp files hold a bare epoch and are
 # written only after EVERY account finished clean. Point nixbackup.monitor at
 # them (kind = "stampfile"). One failing account does not stop the others, but
@@ -231,6 +236,7 @@ let
 
       [storage cal_remote]
       type = "caldav"
+      read_only = true
       url = "${cfg.dav.baseUrl}$calpath"
       username = "$login"
       password.fetch = ["command", "cat", "$cred"]
@@ -248,6 +254,7 @@ let
 
       [storage card_remote]
       type = "carddav"
+      read_only = true
       url = "${cfg.dav.baseUrl}$cardpath"
       username = "$login"
       password.fetch = ["command", "cat", "$cred"]

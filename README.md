@@ -411,7 +411,10 @@ other accounts share with the login are included unless excluded there: with one
 account entry per account (typically a master user logging in on behalf of each),
 exclude the shared namespace so every folder lands once, under its owner.
 Calendar and address-book collections are those below each account's own DAV
-homes (the configured home URL, not the other homes a server may list).
+homes (the configured home URL, not the other homes a server may list). The server is only ever read: mail
+is pulled (deletions are mirrored on the local side only) and both DAV storages
+are read-only, so a local change never reaches the server (a deleted local file
+comes back one run later).
 
 | option | type | default | purpose |
 |---|---|---|---|

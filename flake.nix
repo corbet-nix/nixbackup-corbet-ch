@@ -1704,6 +1704,7 @@
 
                 [storage cal_remote]
                 type = "filesystem"
+                read_only = true
                 path = "$PWD/remote"
                 fileext = ".ics"
 
@@ -1717,6 +1718,19 @@
                 ! grep -q "Broken pipe" vdirsyncer.log || { echo "FAIL - the answering yes still reports its broken pipe:" >&2; cat vdirsyncer.log >&2; exit 1; }
                 [ -s local/default/a1.ics ] || { echo "FAIL - the first run copied nothing:" >&2; cat vdirsyncer.log >&2; exit 1; }
                 echo "ok   - a first discover creates the local collection and the sync copies the event"
+                # 3. the export never writes the server: both remote storages of the script are read-only, and a deleted and an added local
+                #    item stay local (the deleted one comes back from the server, the added one never reaches it)
+                [ "$(awk '/^type = "(caldav|carddav)"$/ { getline; print }' <(awk '/cat > "\$work\/vdirsyncer.conf" <<EOF/ { on = 1; next } on && /^EOF$/ { exit } on { sub(/^ +/, ""); print }' "$scriptPath") | grep -cx 'read_only = true')" = 2 ] \
+                  || { echo "FAIL - the CalDAV and CardDAV storages of the script are not both read_only" >&2; exit 1; }
+                rm local/default/a1.ics; cp remote/default/a1.ics local/default/b1.ics; sed -i 's/UID:a1/UID:b1/' local/default/b1.ics
+                #    (vdirsyncer skips the deletion on the read-only server and forgets the item, so the next run copies it back)
+                for run in 2 3; do
+                  vdirsyncer -c vdirsyncer.conf sync </dev/null > vdirsyncer$run.log 2>&1 || { echo "FAIL - sync $run:" >&2; cat vdirsyncer$run.log >&2; exit 1; }
+                done
+                [ -s remote/default/a1.ics ] || { echo "FAIL - a local deletion reached the server" >&2; exit 1; }
+                [ -z "$(grep -rl 'UID:b1' remote)" ] || { echo "FAIL - a local addition reached the server" >&2; exit 1; }
+                [ -s local/default/a1.ics ] || { echo "FAIL - the deleted local copy did not come back from the server" >&2; cat vdirsyncer3.log >&2; exit 1; }
+                echo "ok   - the server is never written: local deletions and additions stay local"
                 echo ok > $out
               '';
 
