@@ -39,11 +39,13 @@ verify_files() { # id dir into...
   local into reg size want_reg want_size dbn dbs have_reg have_size why=
   for into in "$@"; do
     [ -f "$dir/meta/$into.stats" ] || { why+="$into: no statistics; "; continue; }
-    want_reg=$(sed -n 's/^Number of files: .*reg: \([0-9]*\).*/\1/p' "$dir/meta/$into.stats")
+    # the receiver stores with --fake-super: a symlink, device or special file arrives as a regular file (its kind in an xattr), so
+    # every non-directory entry the sender counted is one file here (opencloud's 413 symlinks failed the plain reg count, 2026-12-09)
+    want_reg=$(awk '/^Number of files:/ { for (i = 1; i <= NF; i++) if ($i ~ /^[(]?(reg|link|dev|special):$/) { v = $(i + 1); gsub(/[^0-9]/, "", v); n += v } } END { print n + 0 }' "$dir/meta/$into.stats")
     want_size=$(sed -n 's/^Total file size: \([0-9]*\) bytes.*/\1/p' "$dir/meta/$into.stats")
     dbn=$(awk -F'\t' -v p="$into/" 'index($1, p) == 1 { n++ } END { print n + 0 }' "$dir/meta/sqlite.tsv" 2>/dev/null || echo 0)
     dbs=$(awk -F'\t' -v p="$into/" 'index($1, p) == 1 { s += $2 } END { print s + 0 }' "$dir/meta/sqlite.tsv" 2>/dev/null || echo 0)
-    have_reg=$(find "$dir/data/$into" -type f | wc -l)
+    have_reg=$(find "$dir/data/$into" \( -type f -o -type l \) | wc -l)
     have_size=$(find "$dir/data/$into" \( -type f -o -type l \) -printf '%s\n' | awk '{ s += $1 } END { print s + 0 }')
     [ "$have_reg" = $((want_reg + dbn)) ] || why+="$into: $have_reg files, the sender listed $want_reg + $dbn database copies; "
     [ "$have_size" = $((want_size + dbs)) ] || why+="$into: $have_size bytes, the sender listed $want_size + $dbs; "
