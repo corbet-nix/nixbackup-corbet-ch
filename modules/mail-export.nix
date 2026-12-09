@@ -13,11 +13,18 @@
 #
 # Two jobs, one script, one lock:
 #   daily  pulls only what changed into `current/` (mbsync keeps its UID state
-#          beside each Maildir; vdirsyncer keeps etags in state/). Nothing is ever
-#          deleted from the export because the server deleted it: a message or
-#          event that disappears upstream stays here (PullNew + PullFlags, no
-#          PullDelete). Calendar and contact deletions are the one exception
-#          vdirsyncer cannot express; the history snapshots below cover them.
+#          beside each Maildir; vdirsyncer keeps etags in state/). What happens to
+#          a message the server deleted is `mirrorDeletions`:
+#            false (default)  it stays in `current/` (Sync Pull New Flags, no Gone,
+#                             Expunge None): the export only ever grows.
+#            true             it disappears from `current/` as well (Sync Pull New
+#                             Gone Flags, ExpungeSolo Near): `current/` is a mirror
+#                             of the server NOW; what was deleted lives on in the
+#                             snapshots of the dataset and in the monthly full copies.
+#          Either way a folder the server removed is removed here once it is empty
+#          (Remove Near; mbsync never removes a non-empty one), never as an error.
+#          Events and cards are always mirrored: vdirsyncer cannot express keeping
+#          what the server deleted, so the snapshots below are their history.
 #   full   once a month downloads EVERYTHING again from scratch into a new
 #          directory `full/<YYYY-MM>`. It shares no state with `current/`, so it
 #          is an independent copy that also proves the whole server can still be
@@ -28,7 +35,7 @@
 # dataset whose snapshots are taken by whatever already snapshots your backups
 # (znapzend, sanoid, ...); that is how a message deleted by mistake last
 # Tuesday is still here. The module never snapshots and never prunes snapshots.
-# It prunes monthly full copies only if `fullKeep` is set (default: keep all).
+# It prunes monthly full copies only if `fullKeep` is set (default: unset, keep all).
 #
 # Credentials: ONE export identity is the intended shape (an account with the
 # server's "act on behalf of another user" permission and nothing else), used as
@@ -192,9 +199,9 @@ let
       Near :src-local:
       Patterns *
       Create Near
-      Remove None
-      Expunge None
-      Sync PullNew PullFlags
+      Remove Near
+      ${if cfg.mirrorDeletions then "ExpungeSolo Near" else "Expunge None"}
+      Sync ${if cfg.mirrorDeletions then "Pull New Gone Flags" else "Pull New Flags"}
       SyncState *
       CopyArrivalDate yes
       EOF
@@ -422,6 +429,18 @@ in
       type = lib.types.nullOr lib.types.ints.positive;
       default = null;
       description = "Newest full copies to keep. Null keeps every one: deleting backups is the owner's decision.";
+    };
+
+    mirrorDeletions = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        What a message the server deleted does to `current/`. False: it stays (the export only grows).
+        True: it is removed too, and only what the server really expunged (mbsync `Sync Gone` with
+        `ExpungeSolo Near`: a message the server merely flagged as deleted stays, with its flag), so
+        `current/` mirrors the server as it is now. The history of deleted mail is then the snapshots of
+        the dataset behind `rootDir` and the monthly full copies. Events and cards are mirrored either way.
+      '';
     };
 
     timeout = lib.mkOption {

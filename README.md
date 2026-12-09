@@ -271,6 +271,7 @@ monthly full copy. Success is two stamp files (`state/stamp-daily`,
 | `nixbackup.mailExport.dailyAt` | string | `"01:40"` | `OnCalendar=` of the incremental job. |
 | `nixbackup.mailExport.fullOn` | string | `"*-*-01 00:30:00"` | `OnCalendar=` of the monthly full copy. |
 | `nixbackup.mailExport.fullKeep` | null or positive int | `null` | Newest full copies to keep; null keeps all. |
+| `nixbackup.mailExport.mirrorDeletions` | bool | `false` | `false`: a message the server deleted stays in `current/` (the export only grows). `true`: it is removed too (mbsync `Sync Gone` + `ExpungeSolo Near`; a message only flagged as deleted stays, with its flag), so `current/` mirrors the server and the dataset's snapshots and the monthly full copies are the history. Events and cards are mirrored either way. |
 | `nixbackup.mailExport.timeout` | string | `"12h"` | `TimeoutStartSec` of both jobs. |
 
 Each `nixbackup.mailExport.accounts.<name>`:

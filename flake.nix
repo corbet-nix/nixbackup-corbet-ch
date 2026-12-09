@@ -1233,6 +1233,88 @@
                 echo "ok   - a first discover creates the local collection and the sync copies the event"
                 echo ok > $out
               '';
+
+          # 12. What the export does with a message the server deleted (`mirrorDeletions`), by BEHAVIOUR: the rendered job script's own
+          #     mbsyncrc runs through the real isync with its IMAP side replaced by a Maildir directory that plays the server (so no
+          #     network): the server expunges one message, only flags another as deleted, expunges a folder's messages and then removes
+          #     the folder. Mirror: the expunged message and the emptied folder are gone here, the flagged message stays with its flag.
+          #     Keep (the default): everything stays, and a folder removed upstream is a warning, never a failed job.
+          mail-export-deletions =
+            let
+              variant =
+                mirror:
+                lib.nixosSystem {
+                  inherit system;
+                  modules = [
+                    self.nixosModules.mailExport
+                    bareStubs
+                    {
+                      nixbackup.mailExport = {
+                        enable = true;
+                        rootDir = "/mnt/files-backup/mail";
+                        imap.host = "imap.example.org";
+                        dav.baseUrl = "https://mail.example.org/dav/";
+                        passwordFile = "/run/secrets/mail-export-password";
+                        accounts.alice = { };
+                        mirrorDeletions = mirror;
+                      };
+                    }
+                  ];
+                };
+              scriptOf =
+                mirror: builtins.head (lib.splitString " " (variant mirror).config.systemd.services.nixbackup-mail-export-daily.serviceConfig.ExecStart);
+            in
+            pkgs.runCommand "nixbackup-check-mail-export-deletions"
+              {
+                nativeBuildInputs = [ pkgs.isync pkgs.gawk pkgs.coreutils pkgs.findutils ];
+                mirrorScript = scriptOf true;
+                keepScript = scriptOf false;
+              }
+              ''
+                export HOME=$PWD
+                fail() { echo "FAIL - $*" >&2; find . -type f -not -path '*/.*' | sort >&2; exit 1; }
+                mkmsg() { mkdir -p "$1/cur" "$1/new" "$1/tmp"; printf 'From: a@x\nTo: b@x\nSubject: %s\nMessage-ID: <%s@x>\nDate: Mon, 1 Dec 2026 10:00:00 +0000\n\nbody\n' "$2" "$2" > "$1/cur/$2:2,S"; }
+                run_case() {
+                  name=$1 script=$2 mirror=$3
+                  mkdir "$name"; cd "$name"
+                  awk '/cat > "\$work\/mbsyncrc" <<EOF/ { on = 1; next } on && /^EOF$/ { exit } on { print }' "$script" \
+                    | sed -e 's|\$out|'"$PWD"'/out|' \
+                    | awk '/^(IMAPAccount|IMAPStore) / { skip = 1 } skip && /^$/ { skip = 0; next } !skip { print }' > rc1
+                  [ -s rc1 ] || fail "$name: no mbsyncrc in the job script"
+                  { printf 'MaildirStore src-remote\nPath %s/far/\nInbox %s/far/INBOX\nSubFolders Verbatim\n\n' "$PWD" "$PWD"; cat rc1; } > rc2
+                  mkdir -p out/Maildir
+                  sync() { mbsync -c rc2 src > sync.log 2>&1 || { cat sync.log >&2; fail "$name: mbsync exited non-zero"; }; }
+                  mkmsg far/INBOX m1; mkmsg far/INBOX m2; mkmsg far/INBOX m3; mkmsg far/Sub s1; mkmsg far/Gone g1
+                  sync
+                  [ "$(find out/Maildir -path '*/cur/*' -type f | wc -l)" = 5 ] || fail "$name: the first sync did not copy the five messages"
+                  # the server: expunges m2, flags m3 as deleted without expunging it, expunges the messages of folder Gone
+                  rm far/INBOX/cur/*m2*
+                  f3=$(ls far/INBOX/cur/*m3*); mv "$f3" "$(echo "$f3" | sed 's/:2,.*/:2,ST/')"
+                  rm far/Gone/cur/*
+                  sync
+                  # ... and then removes the folder Gone
+                  rm -rf far/Gone
+                  sync; sync
+                  # near names are made by mbsync; the UID it gave the message (m1, m2, m3 -> 1, 2, 3) is what identifies one
+                  has() { [ -n "$(find "$1" -maxdepth 1 -name "$2" -print -quit 2> /dev/null)" ]; }
+                  inbox=out/Maildir/INBOX/cur
+                  has $inbox '*,U=1:*' || fail "$name: an untouched message is gone"
+                  has $inbox '*,U=3:2,*T*' || fail "$name: the message the server only flagged as deleted is gone or lost its flag"
+                  has out/Maildir/Sub/cur '*,U=1:*' || fail "$name: a message of an untouched folder is gone"
+                  if [ "$mirror" = 1 ]; then
+                    ! has $inbox '*,U=2:*' || fail "$name: a message the server expunged is still here (mirrorDeletions)"
+                    [ ! -d out/Maildir/Gone ] || fail "$name: a folder the server emptied and removed is still here (mirrorDeletions)"
+                  else
+                    has $inbox '*,U=2:*' || fail "$name: a message the server expunged is gone (the default keeps it)"
+                    has out/Maildir/Gone/cur '*,U=1:*' || fail "$name: a message of a folder the server removed is gone (the default keeps it)"
+                  fi
+                  echo "ok   - $name"
+                  cd ..
+                }
+                run_case mirror "$mirrorScript" 1
+                run_case keep "$keepScript" 0
+                echo ok > $out
+              '';
         }
       );
 
