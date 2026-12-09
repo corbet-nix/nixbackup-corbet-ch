@@ -6,7 +6,8 @@
 #   s3      the copy holds exactly the objects of the source listing the pull wrote (path and size), nothing missing, nothing extra;
 #   files   per tree, the regular files and their total size equal the sender's statistics of this transfer (rsync --stats), plus
 #           the consistent database copies; every database copy passes `PRAGMA integrity_check` here, read-only;
-#   stream  the newest received snapshot is cloned (volmode=dev, read-only), its filesystem is checked read-only (xfs_repair -n or
+#   stream  the newest received snapshot is cloned (volmode=dev, read-only), its filesystem (probed as a filesystem: a DRBD backing volume
+#           also carries DRBD metadata) is checked read-only (xfs_repair -n or
 #           e2fsck -fn), the clone is destroyed.
 # A pass writes <state-dir>/verified/<id> (a bare epoch: the stampfile the monitor reads); a failure writes <state-dir>/failed/<id>
 # and the unit fails. Arrivals that come in while it runs are picked up by the next round of the loop (no event is lost).
@@ -68,7 +69,9 @@ verify_stream() { # id dataset
   dev=/dev/zvol/$clone
   udevadm settle --timeout=60 || true
   for _ in $(seq 1 30); do [ -e "$dev" ] && break; sleep 1; done
-  fstype=$(blkid -o value -s TYPE "$dev" 2>/dev/null || true)
+  # filesystems only (-p -u filesystem): a replicated volume's backing zvol also carries the DRBD metadata, which plain blkid reports
+  # as the TYPE ("drbd", usage raid; every stream failed with "check status 99", 2026-12-10)
+  fstype=$(blkid -p -u filesystem -o value -s TYPE "$dev" 2>/dev/null || true)
   case "$fstype" in
     xfs) xfs_repair -n "$dev" >/dev/null 2>&1 || r=$? ;;
     ext4 | ext3 | ext2) e2fsck -fn "$dev" >/dev/null 2>&1 || r=$? ;;
