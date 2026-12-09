@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
-# The smallest NixOS configuration that composes all three nixbackup modules,
-# used by every check in this flake.
+# The smallest NixOS configuration that composes every nixbackup module, used
+# by the checks of this flake.
 #
 # This is not a machine anyone would run, and the pool and dataset names are
 # placeholders. It exists so the modules can be type-checked and so the units
 # they generate can be asserted against — nothing here touches a real disk, and
 # no pool, host or endpoint from any real system appears.
-{ lib, ... }:
+{ config, lib, ... }:
 let
   # the per-app backups of ../app-backups.nix (lib.appBackups): this placeholder host plays both the receiver and a sender
   appBackups = import ../../lib/app-backups.nix { inherit lib; } (import ../app-backups.nix);
@@ -76,7 +76,8 @@ in
     pushUrl = "https://status.example.com/api/v1/endpoints";
     pushUrlSuffix = "/external";
 
-    targets = {
+    # the verdict of the rcloneCopy job below (rclone-copy-media), merged with the hand-written targets
+    targets = config.nixbackup.rcloneCopy.monitorTargets // {
       example-leaves = {
         kind = "zfs-leaves";
         paths = [
@@ -228,5 +229,23 @@ in
     sourcePlan = "1weeks=>1days";
     destinationPlan = "30days=>1days,1years=>1months";
     onCalendar = "*-*-* 02:00:00";
+  };
+
+  # A readable copy of an rclone-crypt bucket: decrypted into a dataset, only ever adding or updating, verified, watched.
+  users.groups.media = { };
+  users.users.media-copy = { isSystemUser = true; group = "media"; };
+  nixbackup.rcloneCopy.jobs.media = {
+    remote = { provider = "Other"; endpoint = "https://s3.example.org"; region = "example-1"; bucket = "media"; };
+    crypt = { filenameEncryption = "standard"; directoryNameEncryption = true; };
+    credentials = {
+      accessKeyIdFile = "/run/secrets/media-copy/access-key-id";
+      secretAccessKeyFile = "/run/secrets/media-copy/secret-access-key";
+      cryptPasswordFile = "/run/secrets/media-copy/crypt-password";
+      cryptSaltFile = "/run/secrets/media-copy/crypt-salt";
+    };
+    destination = "/tank/backups/files/media";
+    user = "media-copy";
+    group = "media";
+    schedule = "01:00";
   };
 }

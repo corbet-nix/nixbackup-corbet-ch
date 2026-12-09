@@ -4,9 +4,10 @@ Backup and replication discipline for a NixOS fleet, packaged as NixOS modules,
 one system-manager module, and three library functions. The modules cover ZFS
 receive-destination safety, runtime bootstrap of missing replication targets,
 ground-truth freshness and integrity monitoring, BTRFS push and pull
-replication, verified file pulls, per-app backups driven by one declared list,
-frozen zvol streaming, a portable mail export, and (for non-NixOS hosts)
-snapper snapshot push. All modules share the `nixbackup.*` option namespace.
+replication, verified file pulls, readable copies of S3 buckets (decrypted from
+rclone crypt), per-app backups driven by one declared list, frozen zvol
+streaming, a portable mail export, and (for non-NixOS hosts) snapper snapshot
+push. All modules share the `nixbackup.*` option namespace.
 
 The repository is one of a set of independent `nix*` repositories. It takes no
 sibling repository as a flake input, and no sibling repository was found that
@@ -17,7 +18,7 @@ takes this one as an input; its only flake input is `nixpkgs`. See
 
 | output | contents |
 |---|---|
-| `nixosModules` | `destinations`, `autobootstrap`, `monitor`, `btrbkPush`, `localSnapshots`, `btrbkPull`, `filesPull`, `appReceiver`, `zvolPush`, `mailExport` |
+| `nixosModules` | `destinations`, `autobootstrap`, `monitor`, `btrbkPush`, `localSnapshots`, `btrbkPull`, `filesPull`, `rcloneCopy`, `appReceiver`, `zvolPush`, `mailExport` |
 | `systemManagerModules` | `snapperBackup` (system-manager only; no `nixosModules` export) |
 | `lib` | `tree`, `appBackups`, `appBackupImage` |
 | `checks` | the checks listed under [Checks and tests](#checks-and-tests), for `x86_64-linux` and `aarch64-linux` |
@@ -185,6 +186,71 @@ Each `nixbackup.filesPull.jobs.<name>`:
 | `...paths` | non-empty list of string | required (no default) | Relative files below `root`; absolute paths and `..` are rejected by an assertion. |
 | `...destination` | string | required (no default) | Local directory receiving the files; it must already exist. |
 | `...schedule` | string | `"weekly"` | systemd `OnCalendar=` of the pull (`Persistent = true`). |
+
+### `nixbackup.rcloneCopy` — `modules/rclone-copy.nix`
+
+Copies the files of an S3 bucket into a local directory, decrypted when the
+bucket was written through an rclone crypt layer, so the copy opens without
+rclone, the bucket or its keys. Each job is `nixbackup-rclone-copy-<name>.service`
+and a timer. There is no `enable` option: the module is active when at least one
+job is declared.
+
+A run:
+
+1. `rclone copy` from the bucket into `destination`. The copy only adds or
+   updates: a file deleted from the bucket stays in the copy, a file changed in
+   the bucket is replaced. Nothing in `destination` is ever deleted.
+2. `rclone check --one-way --size-only`: every file of the bucket must be in the
+   copy with its size. With crypt, rclone authenticates every block of an object
+   while it decrypts it, so a file that arrived with its full size is the file
+   that was uploaded.
+3. The file and byte counts of both sides go to the journal and to
+   `/var/lib/nixbackup-rclone-copy/<name>/summary`.
+
+The run fails, and writes `/var/lib/nixbackup-rclone-copy/<name>/failed` instead
+of `verified` (both a bare epoch), when `destination` is not a mount point
+(`requireMountpoint`), when rclone reports any error, when a name in the bucket
+cannot be decrypted (crypt `strict_names`: a wrong password or a foreign object
+is an error, not a skipped file), or when the bucket lists no file while the
+copy holds files (`allowEmptySource`). `monitorTargets` turns `verified` into a
+`stampfile` target per job.
+
+Credentials are files holding one value each, handed to the job through
+systemd `LoadCredential`, so they may be root-only. The job writes the rclone
+configuration into its `RuntimeDirectory` (tmpfs, mode 0700, removed when the
+unit stops) and passes it with `--config`; no value is placed in the Nix store,
+the journal, the environment or a command line. History is not the module's job:
+put `destination` on a dataset that your snapshot tool snapshots.
+
+| option | type | default | purpose |
+|---|---|---|---|
+| `nixbackup.rcloneCopy.jobs` | attrs of job submodule | `{ }` | Named copies; each becomes `nixbackup-rclone-copy-<name>.service` and a timer. |
+| `nixbackup.rcloneCopy.monitorTargets` | attrs | derived (read-only) | One `stampfile` monitor target per job, named `rclone-copy-<name>`. |
+
+Each `nixbackup.rcloneCopy.jobs.<name>`:
+
+| option | type | default | purpose |
+|---|---|---|---|
+| `...remote.provider` | string | `"Other"` | rclone's s3 provider. |
+| `...remote.endpoint` | null or string | `null` | S3 endpoint URL. |
+| `...remote.region` | null or string | `null` | S3 region. |
+| `...remote.bucket` | string | required (no default) | The bucket, optionally `bucket/prefix`. |
+| `...remote.extraConfig` | attrs of string | `{ }` | More s3 remote options as rclone config keys. |
+| `...crypt` | null or crypt submodule | `null` | The rclone crypt layer the bucket was written through: `filenameEncryption` (`"standard"`), `directoryNameEncryption` (`true`). Null copies the objects as they are. |
+| `...credentials.accessKeyIdFile` | string | required (no default) | File holding the S3 access key id. |
+| `...credentials.secretAccessKeyFile` | string | required (no default) | File holding the S3 secret access key. |
+| `...credentials.cryptPasswordFile` | null or string | `null` | File holding the crypt password, plain; required with `crypt` (assertion). |
+| `...credentials.cryptSaltFile` | null or string | `null` | File holding the crypt salt (rclone's `password2`), plain; required with `crypt` (assertion). |
+| `...destination` | string | required (no default) | Directory receiving the files; normally a dataset's mount point. Its top directory is given to `user`:`group` with mode 0700 at every start. |
+| `...requireMountpoint` | bool | `true` | Refuse to run unless `destination` is a mount point. |
+| `...user` | string | required (no default) | User the job runs as; it owns the copy. The module creates no user. |
+| `...group` | string | required (no default) | Group the job runs as. |
+| `...schedule` | string | `"daily"` | systemd `OnCalendar=` of the run (`Persistent = true`). |
+| `...allowEmptySource` | bool | `false` | Accept a bucket that lists no file while the copy holds files. |
+| `...package` | package | `pkgs.rclone` | rclone. |
+| `...transfers` | null or positive int | `null` | rclone `--transfers`; null keeps rclone's default. |
+| `...extraArgs` | list of string | `[ ]` | More flags for `rclone copy`. |
+| `...maxAgeHours` | positive int | `26` | Freshness deadline of the job's monitor target. |
 
 ### `nixbackup.appReceiver` — `modules/app-receiver.nix`
 
@@ -377,6 +443,25 @@ nixbackup.filesPull.jobs.box = {
 };
 ```
 
+An `rcloneCopy` job of a crypt bucket, watched by the monitor:
+
+```nix
+nixbackup.rcloneCopy.jobs.media = {
+  remote = { endpoint = "https://s3.example.org"; bucket = "media"; };
+  crypt = { };
+  credentials = {
+    accessKeyIdFile = "/run/secrets/media-copy/access-key-id";
+    secretAccessKeyFile = "/run/secrets/media-copy/secret-access-key";
+    cryptPasswordFile = "/run/secrets/media-copy/crypt-password";
+    cryptSaltFile = "/run/secrets/media-copy/crypt-salt";
+  };
+  destination = "/tank/backups/files/media";
+  user = "media-copy";
+  group = "media";
+};
+nixbackup.monitor.targets = config.nixbackup.rcloneCopy.monitorTargets;
+```
+
 More complete examples are in [`examples/configuration.nix`](examples/configuration.nix)
 (destinations, autobootstrap and monitor on one host) and
 [`examples/host/configuration.nix`](examples/host/configuration.nix) (the
@@ -433,6 +518,7 @@ modules and execute it against mocks. The complete set:
 |---|---|
 | `tree-rule` | `lib.tree.mirror` and `lib.tree.copy` derive the expected paths, `masterPath` refuses a pool, and `violations` returns exactly the expected list for a fixture catalog. |
 | `files-pull-verifies` | A `filesPull` job builds a timer; its script compares remote `sha256sum` output with the copy, pins `StrictHostKeyChecking=yes`, uses `set -euo pipefail`, and a `..` path fails the build. |
+| `rclone-copy-behaviour` | Executes a rendered `rcloneCopy` job script against `rclone serve s3` on loopback, serving a bucket written through rclone crypt: the first run copies and decrypts every file and writes `verified`; a file the bucket deleted stays, a changed file is updated, a new file arrives; a wrong key, a wrong crypt password, an object whose name does not decrypt, and an empty bucket over a non-empty copy each fail the run for that reason, write `failed` and leave `verified` unchanged; an empty bucket into an empty copy passes. The rclone configuration never outlives a run. |
 | `modules-evaluate` | All `nixosModules` plus `modules/snapper-backup.nix` evaluate together on `examples/host/configuration.nix`. |
 | `interval-timers-rearm-after-activation` | The monitor, destinations and autobootstrap timers seed `OnActiveSec`, use `OnUnitActiveSec`, and carry no `OnBootSec` or `Persistent`. |
 | `appbackups-zfs-door-stays-in-its-subtree` | Executes `scripts/app-backups/recv-zfs.py` against a stand-in `zfs`: in-subtree commands run, out-of-subtree and mutating commands are refused, receives are unmounted and stamped. |
@@ -455,9 +541,13 @@ modules and execute it against mocks. The complete set:
 | `snapperbackup-distro-gates-the-template-package` | `distro = "arch"` yields `[ ]`, `"cachyos"` yields `["cachyos-snapper-support"]`, and a typo is rejected. |
 | `snapperbackup-dropin-clears-before-setting-oncalendar` | The timer drop-in contains an empty `OnCalendar=` before the declared `OnCalendar=` value, in that order. |
 | `snapperbackup-json-composes-target-path` | The rendered JSON composes `target-path` as `targetPathPrefix/targetSubvolume`, sets `ssh-host`, and emits `target-<tool>-bin` keys without a doubled `-bin-bin` suffix. |
+| `mail-export-first-run` | The job script's generated `mbsyncrc` (with the example's `imap.pipelineDepth`) passes the real isync parser, and its vdirsyncer discover step, fed an answer for the create prompt, creates the local collection and syncs an event from a stand-in server directory. |
+| `mail-export-deletions` | Runs the job script's `mbsyncrc` through the real isync against a Maildir that plays the server: with `mirrorDeletions` an expunged message and a removed folder disappear, a message only flagged as deleted stays with its flag; by default everything stays. |
 
 The checks inspect or execute generated units; they do not create a ZFS pool, a
-BTRFS filesystem, or a container, and do not receive a real stream.
+BTRFS filesystem, or a container, and do not receive a real stream. The only
+server any check talks to is a local stand-in (`rclone serve s3` on loopback, a
+Maildir or directory playing a mail or DAV server).
 
 Run them with:
 

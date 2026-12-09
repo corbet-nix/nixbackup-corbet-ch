@@ -1,0 +1,443 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# nixbackup.rcloneCopy -- a readable copy of an S3 bucket (optionally behind an rclone crypt layer) on a local file system.
+#
+# Each job copies the bucket's files into `destination`, decrypted when `crypt` is set, so the copy opens without rclone, the
+# bucket or its keys. One run per schedule (nixbackup-rclone-copy-<name>.service and its timer):
+#
+#   1. `rclone copy` from the bucket into `destination`. The copy only ever ADDS or UPDATES: a file deleted from the bucket stays
+#      here, a file changed in the bucket is replaced here. Nothing in `destination` is ever deleted, so a clean-up of the bucket
+#      never reaches the copy. Interrupted downloads go to temporary names and never appear under a file's real name.
+#   2. `rclone check --one-way --size-only` of the bucket against the copy: every file of the bucket must be here with its size.
+#      Content is proven by the transfer itself: rclone crypt authenticates every 64 KiB block of an object as it decrypts it, so a
+#      file that arrived with its full size is the file that was uploaded. Files that exist only here (deleted from the bucket) are
+#      not an error. Without `crypt` rclone compares whatever hash both sides share during the copy.
+#   3. The counts of both sides (files and bytes of the bucket, files and bytes of the copy) go to the journal and to
+#      `<stateDir>/summary`.
+#
+# FAILS LOUD. The run fails, and writes `<stateDir>/failed` (a bare epoch) instead of `<stateDir>/verified`, when:
+#   - `destination` is not a mount point (requireMountpoint): a dataset that failed to mount is never written through;
+#   - rclone reports any error in the copy or the check (rclone's exit code);
+#   - a name in the bucket cannot be decrypted (crypt `strict_names`: a wrong password or a foreign object is an error, never a
+#     silently skipped file);
+#   - the bucket lists no file while the copy holds files (a wrong bucket, prefix or key that still lists), unless allowEmptySource.
+# `<stateDir>/verified` is written only after all of it held; `monitorTargets` hands it to nixbackup.monitor (kind "stampfile").
+#
+# CREDENTIALS. The module stores none. `credentials.*` name FILES holding one value each (the S3 key pair; the crypt password and
+# salt in plain form); they may be root-only: systemd hands them to the job through LoadCredential, so the job may run as an
+# unprivileged user. The job writes the rclone configuration into its RuntimeDirectory (tmpfs, mode 0700, removed by systemd when the
+# unit stops, also on failure) and passes it with --config: no value is ever in the store, the journal, the environment or a command
+# line. The crypt password and salt are obscured for rclone with `rclone obscure -` from stdin (rclone's obscuring is reversible: the
+# file is as secret as the plain values, and lives exactly as long as the run). Producing and removing the source files is the
+# caller's (e.g. a oneshot that decrypts them just before the job and an ExecStopPost that removes them).
+#
+# HISTORY is not this module's job. `destination` is meant to be a dataset whose snapshots are taken by whatever snapshots your
+# backups (znapzend, sanoid, ...); they hold the earlier version of a file the bucket replaced. The module never snapshots or prunes.
+#
+# OWNERSHIP. The job runs as `user`:`group`; at every start, as root and after the mount point check, the top directory of
+# `destination` is given to them with mode 0700. Files and directories are created with the job's UMask (0077).
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
+
+let
+  cfg = config.nixbackup.rcloneCopy;
+  esc = lib.escapeShellArg;
+  unitOf = name: "nixbackup-rclone-copy-${name}";
+  stateOf = name: "/var/lib/nixbackup-rclone-copy/${name}";
+
+  job = lib.types.submodule {
+    options = {
+      remote = {
+        provider = lib.mkOption {
+          type = lib.types.str;
+          default = "Other";
+          example = "Mega";
+          description = "rclone's s3 provider (AWS, Cloudflare, Mega, Other, ...).";
+        };
+        endpoint = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          example = "https://s3.example.org";
+          description = "S3 endpoint URL; null = none.";
+        };
+        region = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "S3 region; null = none.";
+        };
+        bucket = lib.mkOption {
+          type = lib.types.str;
+          example = "media";
+          description = "The bucket, optionally bucket/prefix.";
+        };
+        extraConfig = lib.mkOption {
+          type = lib.types.attrsOf lib.types.str;
+          default = { };
+          example = {
+            list_version = "2";
+          };
+          description = "More options of the s3 remote, as rclone config keys.";
+        };
+      };
+
+      crypt = lib.mkOption {
+        type = lib.types.nullOr (
+          lib.types.submodule {
+            options = {
+              filenameEncryption = lib.mkOption {
+                type = lib.types.enum [
+                  "standard"
+                  "obfuscate"
+                  "off"
+                ];
+                default = "standard";
+                description = "rclone crypt filename_encryption, as the bucket was written.";
+              };
+              directoryNameEncryption = lib.mkOption {
+                type = lib.types.bool;
+                default = true;
+                description = "rclone crypt directory_name_encryption, as the bucket was written.";
+              };
+            };
+          }
+        );
+        default = null;
+        description = "The rclone crypt layer the bucket was written through (one encrypted object per file); null = copy the objects as they are.";
+      };
+
+      credentials = {
+        accessKeyIdFile = lib.mkOption {
+          type = lib.types.str;
+          example = "/run/secrets/media-copy/access-key-id";
+          description = "File holding the S3 access key id (read through a systemd credential; may be root-only).";
+        };
+        secretAccessKeyFile = lib.mkOption {
+          type = lib.types.str;
+          example = "/run/secrets/media-copy/secret-access-key";
+          description = "File holding the S3 secret access key.";
+        };
+        cryptPasswordFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          example = "/run/secrets/media-copy/crypt-password";
+          description = "File holding the crypt password, plain (not obscured). Required with `crypt`.";
+        };
+        cryptSaltFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          example = "/run/secrets/media-copy/crypt-salt";
+          description = "File holding the crypt salt (rclone's password2), plain. Required with `crypt`.";
+        };
+      };
+
+      destination = lib.mkOption {
+        type = lib.types.str;
+        example = "/tank/backups/files/media";
+        description = "The local directory that receives the files at their paths in the bucket; normally a dataset's mount point.";
+      };
+
+      requireMountpoint = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Refuse to run unless `destination` is a mount point, so a failed mount cannot fill the parent file system.";
+      };
+
+      user = lib.mkOption {
+        type = lib.types.str;
+        description = "The user the job runs as; it owns the copy. The module creates no user.";
+      };
+
+      group = lib.mkOption {
+        type = lib.types.str;
+        description = "The group the job runs as.";
+      };
+
+      schedule = lib.mkOption {
+        type = lib.types.str;
+        default = "daily";
+        example = "01:00";
+        description = "systemd OnCalendar of the run (Persistent: a missed run is made up at the next boot).";
+      };
+
+      allowEmptySource = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Accept a bucket that lists no file while the copy holds files. False fails such a run: it is the signature of a wrong bucket, prefix or key.";
+      };
+
+      package = lib.mkOption {
+        type = lib.types.package;
+        default = pkgs.rclone;
+        defaultText = lib.literalExpression "pkgs.rclone";
+        description = "rclone.";
+      };
+
+      transfers = lib.mkOption {
+        type = lib.types.nullOr lib.types.ints.positive;
+        default = null;
+        description = "rclone --transfers (files downloaded at a time); null keeps rclone's default.";
+      };
+
+      extraArgs = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = "More flags for `rclone copy`.";
+      };
+
+      maxAgeHours = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 26;
+        description = "Freshness deadline of the verdict in `monitorTargets` (a daily run plus its duration).";
+      };
+    };
+  };
+
+  # the rclone remotes inside the generated configuration
+  base = "source-s3";
+  top = "source";
+
+  prepare =
+    name: j:
+    pkgs.writeShellScript "${unitOf name}-prepare" ''
+      set -u
+      export PATH=${
+        lib.makeBinPath [
+          pkgs.coreutils
+          pkgs.util-linux
+        ]
+      }
+      dest=${esc j.destination}
+      ${lib.optionalString j.requireMountpoint ''
+        if ! mountpoint -q "$dest"; then
+          echo "${unitOf name}: $dest is not a mount point; refusing to write" >&2
+          date +%s > "$STATE_DIRECTORY/failed" && chown ${esc "${j.user}:${j.group}"} "$STATE_DIRECTORY/failed"
+          exit 1
+        fi
+      ''}
+      mkdir -p "$dest" && chown ${esc "${j.user}:${j.group}"} "$dest" && chmod 0700 "$dest"
+    '';
+
+  script =
+    name: j:
+    pkgs.writeShellScript (unitOf name) ''
+      set -uo pipefail
+      export PATH=${
+        lib.makeBinPath [
+          j.package
+          pkgs.coreutils
+          pkgs.findutils
+          pkgs.gawk
+          pkgs.jq
+          pkgs.util-linux
+        ]
+      }
+      unit=${esc (unitOf name)}
+      dest=${esc j.destination}
+      state="$STATE_DIRECTORY"
+      run="$RUNTIME_DIRECTORY"
+      conf="$run/rclone.conf"
+      umask 077
+
+      ok=0
+      finish() {
+        rm -f "$conf"
+        if [ "$ok" = 1 ]; then
+          date +%s > "$state/.verified.tmp" && mv -f "$state/.verified.tmp" "$state/verified" && rm -f "$state/failed"
+        else
+          date +%s > "$state/failed"
+          echo "$unit: FAILED; the last verified copy stays as it was" >&2
+        fi
+      }
+      trap finish EXIT
+      fail() { echo "$unit: $*" >&2; exit 1; }
+
+      ${lib.optionalString j.requireMountpoint ''
+        mountpoint -q "$dest" || fail "$dest is not a mount point; refusing to write"
+      ''}
+      [ -d "$dest" ] && [ -w "$dest" ] || fail "$dest is not a writable directory"
+
+      # load <variable> <credential>: one value of a credential file into a shell variable (never an argument, never exported)
+      load() {
+        local f="''${CREDENTIALS_DIRECTORY:-}/$2"
+        [ -s "$f" ] || fail "the credential $2 is missing or empty"
+        printf -v "$1" '%s' "$(< "$f")"
+        case "''${!1}" in *$'\n'*) fail "the credential $2 holds more than one line" ;; esac
+      }
+      load access_key_id access-key-id
+      load secret_access_key secret-access-key
+      ${lib.optionalString (j.crypt != null) ''
+        load crypt_password crypt-password
+        load crypt_salt crypt-salt
+        # plain in, obscured for rclone (stdin; printf is a shell builtin)
+        crypt_password=$(printf '%s\n' "$crypt_password" | rclone obscure -) && [ -n "$crypt_password" ] || fail "rclone obscure failed"
+        crypt_salt=$(printf '%s\n' "$crypt_salt" | rclone obscure -) && [ -n "$crypt_salt" ] || fail "rclone obscure failed"
+      ''}
+
+      {
+        printf '[%s]\n' ${base}
+        printf 'type = s3\n'
+        printf 'provider = %s\n' ${esc j.remote.provider}
+        ${lib.optionalString (
+          j.remote.endpoint != null
+        ) "printf 'endpoint = %s\\n' ${esc j.remote.endpoint}"}
+        ${lib.optionalString (j.remote.region != null) "printf 'region = %s\\n' ${esc j.remote.region}"}
+        # a key limited to one bucket can neither HEAD nor create it
+        printf 'no_check_bucket = true\n'
+        ${lib.concatStrings (
+          lib.mapAttrsToList (k: v: "printf '%s = %s\\n' ${esc k} ${esc v}\n") j.remote.extraConfig
+        )}
+        printf 'access_key_id = %s\n' "$access_key_id"
+        printf 'secret_access_key = %s\n' "$secret_access_key"
+        ${lib.optionalString (j.crypt != null) ''
+          printf '\n[%s]\n' ${top}
+          printf 'type = crypt\n'
+          printf 'remote = %s\n' ${esc "${base}:${j.remote.bucket}"}
+          printf 'filename_encryption = %s\n' ${esc j.crypt.filenameEncryption}
+          printf 'directory_name_encryption = %s\n' ${lib.boolToString j.crypt.directoryNameEncryption}
+          # a name that does not decrypt is an error, never a silently skipped file
+          printf 'strict_names = true\n'
+          printf 'password = %s\n' "$crypt_password"
+          printf 'password2 = %s\n' "$crypt_salt"
+        ''}
+      } > "$conf" || fail "cannot write the rclone configuration"
+      unset access_key_id secret_access_key ${
+        lib.optionalString (j.crypt != null) "crypt_password crypt_salt"
+      }
+
+      src=${esc (if j.crypt == null then "${base}:${j.remote.bucket}" else "${top}:")}
+      rc_() { rclone --config "$conf" --cache-dir "$run/cache" "$@"; }
+
+      # 1. the copy: adds and updates, never deletes
+      rc_ copy "$src" "$dest" --log-level INFO --stats-one-line --stats 5m \
+        ${
+          lib.optionalString (j.transfers != null) "--transfers ${toString j.transfers}"
+        } ${lib.escapeShellArgs j.extraArgs} \
+        || fail "rclone copy reported errors (exit $?)"
+
+      # 2. the proof: every file of the bucket is here with its size
+      rc_ check "$src" "$dest" --one-way --size-only --log-level NOTICE \
+        || fail "rclone check: the copy lacks files of the bucket or holds them with another size (exit $?)"
+
+      # 3. the counts of both sides
+      size=$(rc_ size "$src" --json) || fail "rclone size failed"
+      src_files=$(jq -r .count <<< "$size") src_bytes=$(jq -r .bytes <<< "$size")
+      read -r dst_files dst_bytes < <(find "$dest" -type f -printf '%s\n' | awk '{ n++; s += $1 } END { printf "%d %d\n", n, s }')
+      if [ "$src_files" = 0 ] && [ "$dst_files" != 0 ]; then
+        ${
+          if j.allowEmptySource then
+            ''echo "$unit: the bucket lists no file; the copy keeps its $dst_files files (allowEmptySource)"''
+          else
+            ''fail "the bucket lists no file while the copy holds $dst_files: a wrong bucket, prefix or key? (allowEmptySource accepts it)"''
+        }
+      fi
+      printf 'source_files=%s source_bytes=%s copy_files=%s copy_bytes=%s\n' "$src_files" "$src_bytes" "$dst_files" "$dst_bytes" | tee "$state/summary"
+      ok=1
+      echo "$unit: copy complete and verified"
+    '';
+in
+{
+  options.nixbackup.rcloneCopy = {
+    jobs = lib.mkOption {
+      type = lib.types.attrsOf job;
+      default = { };
+      description = "Named copies; each becomes nixbackup-rclone-copy-<name>.service and its timer.";
+    };
+
+    monitorTargets = lib.mkOption {
+      type = lib.types.attrs;
+      readOnly = true;
+      description = "Derived: one nixbackup.monitor stampfile target per job, `rclone-copy-<name>` (merge it into nixbackup.monitor.targets).";
+      default = lib.mapAttrs' (
+        name: j:
+        lib.nameValuePair "rclone-copy-${name}" {
+          kind = "stampfile";
+          inherit (j) maxAgeHours;
+          paths = [ "${stateOf name}/verified" ];
+        }
+      ) cfg.jobs;
+    };
+  };
+
+  config = lib.mkIf (cfg.jobs != { }) {
+    assertions = lib.concatLists (
+      lib.mapAttrsToList (name: j: [
+        {
+          assertion =
+            j.crypt == null || (j.credentials.cryptPasswordFile != null && j.credentials.cryptSaltFile != null);
+          message = "nixbackup.rcloneCopy.jobs.${name}: crypt needs credentials.cryptPasswordFile and credentials.cryptSaltFile";
+        }
+        {
+          assertion = lib.hasPrefix "/" j.destination && j.destination != "/";
+          message = "nixbackup.rcloneCopy.jobs.${name}.destination must be an absolute path below /";
+        }
+      ]) cfg.jobs
+    );
+
+    systemd.services = lib.mapAttrs' (
+      name: j:
+      lib.nameValuePair (unitOf name) {
+        description = "Readable copy of the bucket ${j.remote.bucket}${
+          lib.optionalString (j.crypt != null) " (decrypted)"
+        } into ${j.destination} (nixbackup.rcloneCopy.${name})";
+        after = [ "network-online.target" ];
+        wants = [ "network-online.target" ];
+        unitConfig.RequiresMountsFor = [ j.destination ];
+        # timer-driven and possibly long: a switch must never start, stop or wait for it
+        restartIfChanged = false;
+        stopIfChanged = false;
+        serviceConfig = {
+          Type = "oneshot";
+          User = j.user;
+          Group = j.group;
+          UMask = "0077";
+          StateDirectory = "nixbackup-rclone-copy/${name}";
+          StateDirectoryMode = "0755";
+          RuntimeDirectory = unitOf name;
+          RuntimeDirectoryMode = "0700";
+          LoadCredential = [
+            "access-key-id:${j.credentials.accessKeyIdFile}"
+            "secret-access-key:${j.credentials.secretAccessKeyFile}"
+          ]
+          ++ lib.optionals (j.crypt != null) [
+            "crypt-password:${j.credentials.cryptPasswordFile}"
+            "crypt-salt:${j.credentials.cryptSaltFile}"
+          ];
+          # `+`: as root, before the job: the mount point check and the owner of the top directory
+          ExecStartPre = "+${prepare name j}";
+          ExecStart = script name j;
+          # sandbox: it reads the network and writes one directory
+          ReadWritePaths = [ j.destination ];
+          ProtectSystem = "strict";
+          ProtectHome = true;
+          PrivateTmp = true;
+          PrivateDevices = true;
+          NoNewPrivileges = true;
+          ProtectKernelTunables = true;
+          ProtectControlGroups = true;
+          RestrictAddressFamilies = [
+            "AF_INET"
+            "AF_INET6"
+            "AF_UNIX"
+            "AF_NETLINK"
+          ];
+          CapabilityBoundingSet = "";
+        };
+      }
+    ) cfg.jobs;
+
+    systemd.timers = lib.mapAttrs' (
+      name: j:
+      lib.nameValuePair (unitOf name) {
+        wantedBy = [ "timers.target" ];
+        timerConfig = {
+          OnCalendar = j.schedule;
+          Persistent = true;
+        };
+      }
+    ) cfg.jobs;
+  };
+}

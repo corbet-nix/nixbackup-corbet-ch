@@ -17,7 +17,7 @@
       forAllSystems = f: lib.genAttrs systems f;
     in
     {
-      # Six NixOS modules, plus a seventh system-manager-only one, each
+      # The NixOS modules below, plus one system-manager-only module, each
       # independently toggleable, sharing one namespace (`nixbackup.*`). The
       # first three share one convention (ZFS user-properties as the runtime
       # source of truth, never a hand-maintained list); the next three are
@@ -65,6 +65,10 @@
         # remote before anything replaces the destination -- the small state of a box with no snapshot-capable file system.
         filesPull = ./modules/files-pull.nix;
 
+        # nixbackup.rcloneCopy: a readable copy of an S3 bucket (decrypted when it was written through rclone crypt) on a local
+        # file system: only ever adds or updates, proves the copy complete against the bucket, and writes a verdict stamp.
+        rcloneCopy = ./modules/rclone-copy.nix;
+
         # nixbackup.appReceiver: the RECEIVER of lib.appBackups (per-app backups at the level the app thinks in): the copies'
         # datasets, the forced-command doors of the senders, and the idle-priority verification started by each arrival.
         appReceiver = ./modules/app-receiver.nix;
@@ -80,7 +84,7 @@
         mailExport = ./modules/mail-export.nix;
       };
 
-      # A seventh module, system-manager only (see its own header for why no
+      # One more module, system-manager only (see its own header for why no
       # nixosModules export -- nixpkgs' own services.snapper is the better
       # fit for a real NixOS host). Otherwise the same push shape as
       # btrbkPush, for a non-NixOS host (Arch/CachyOS today) whose only
@@ -254,6 +258,126 @@
               nixbackup.filesPull.jobs.bad = { remote = "r"; root = "/"; paths = [ "../etc/shadow" ]; destination = "/x"; };
             }) "filesPull: a path with .. must be refused";
             pkgs.writeText "nixbackup-files-pull-verifies" "ok";
+
+          # rcloneCopy, by BEHAVIOUR: the rendered job script runs against a real S3 endpoint (`rclone serve s3` on loopback, no
+          # network) that serves a bucket written through rclone crypt. It must copy and decrypt everything; keep a file the bucket
+          # deleted and take a file the bucket changed; and fail, writing `failed` and leaving `verified` as it was, on a wrong key, a
+          # wrong crypt password, an object whose name does not decrypt, and a bucket that lists nothing while the copy holds files.
+          rclone-copy-behaviour =
+            let
+              h = lib.nixosSystem {
+                inherit system;
+                modules = [
+                  self.nixosModules.rcloneCopy
+                  bareStubs
+                  {
+                    users.groups.media = { };
+                    users.users.media-copy = {
+                      isSystemUser = true;
+                      group = "media";
+                    };
+                    nixbackup.rcloneCopy.jobs.media = {
+                      remote = {
+                        endpoint = "http://127.0.0.1:18080";
+                        bucket = "media";
+                      };
+                      crypt = { };
+                      credentials = {
+                        accessKeyIdFile = "/run/secrets/media/access-key-id";
+                        secretAccessKeyFile = "/run/secrets/media/secret-access-key";
+                        cryptPasswordFile = "/run/secrets/media/crypt-password";
+                        cryptSaltFile = "/run/secrets/media/crypt-salt";
+                      };
+                      destination = "/nonexistent/copy";
+                      requireMountpoint = false;
+                      user = "media-copy";
+                      group = "media";
+                    };
+                  }
+                ];
+              };
+              svc = h.config.systemd.services.nixbackup-rclone-copy-media;
+              example = units.nixbackup-rclone-copy-media;
+            in
+            assert lib.assertMsg (h.config.systemd.timers ? nixbackup-rclone-copy-media) "rcloneCopy: no timer for the job";
+            assert lib.assertMsg (!svc.restartIfChanged && !svc.stopIfChanged) "rcloneCopy: a switch must never restart or stop a running copy";
+            assert lib.assertMsg (h.config.nixbackup.rcloneCopy.monitorTargets.rclone-copy-media.paths == [ "/var/lib/nixbackup-rclone-copy/media/verified" ])
+              "rcloneCopy: the monitor target must read the verdict stamp";
+            assert lib.assertMsg (lib.length svc.serviceConfig.LoadCredential == 4) "rcloneCopy: the four values must arrive as systemd credentials";
+            pkgs.runCommand "nixbackup-check-rclone-copy-behaviour"
+              {
+                nativeBuildInputs = [
+                  pkgs.rclone
+                  pkgs.coreutils
+                  pkgs.gnused
+                  pkgs.gnugrep
+                  pkgs.diffutils
+                  pkgs.findutils
+                ];
+                job = "${svc.serviceConfig.ExecStart}";
+                prepare = example.serviceConfig.ExecStartPre;
+              }
+              ''
+                export HOME=$PWD
+                fail() { echo "FAIL - $*" >&2; exit 1; }
+                # the example host keeps requireMountpoint: its prepare step (run as root) checks the mount point before it touches anything
+                grep -q 'mountpoint -q "$dest"' "''${prepare#+}" || fail "the prepare step does not check the mount point"
+
+                # a bucket written through rclone crypt, served over S3 on loopback (no directory cache: every listing sees the bucket as it is)
+                mkdir -p plain/recordings/cam-a plain/projects/demo plain/library served/media served/empty cred state run
+                head -c 3000000 /dev/urandom > plain/recordings/cam-a/take-1.mp4
+                echo '{"cut": 1}' > plain/projects/demo/edit.json
+                echo "a note" > "plain/library/read me.txt"
+                export RCLONE_CONFIG=/dev/null RCLONE_CONFIG_SEED_TYPE=crypt RCLONE_CONFIG_SEED_REMOTE=$PWD/served/media
+                RCLONE_CONFIG_SEED_PASSWORD=$(printf 'pw\n' | rclone obscure -); export RCLONE_CONFIG_SEED_PASSWORD
+                RCLONE_CONFIG_SEED_PASSWORD2=$(printf 'salt\n' | rclone obscure -); export RCLONE_CONFIG_SEED_PASSWORD2
+                rclone copy plain seed: -q
+                [ -z "$(find served/media -name 'take-1.mp4')" ] || fail "the seed bucket is not encrypted"
+                rclone serve s3 --auth-key exampleaccesskey,examplesecretkey0123456789 --addr 127.0.0.1:18080 --dir-cache-time 0s served > serve.log 2>&1 &
+                for _ in $(seq 100); do (exec 3<>/dev/tcp/127.0.0.1/18080) 2>/dev/null && break; sleep 0.1; done
+
+                printf 'exampleaccesskey\n' > cred/access-key-id; printf 'examplesecretkey0123456789\n' > cred/secret-access-key; printf 'pw\n' > cred/crypt-password; printf 'salt\n' > cred/crypt-salt
+                sed "s|/nonexistent/copy|$PWD/copy|g" "$job" > job.sh
+                mkdir copy
+                # the job as systemd starts it: nothing of this shell's environment, only the unit's directories
+                run() { [ ! -d run ] || rm -r run; mkdir run; env -i HOME="$PWD" STATE_DIRECTORY="$PWD/state" RUNTIME_DIRECTORY="$PWD/run" CREDENTIALS_DIRECTORY="$PWD/cred" ${pkgs.bash}/bin/bash "''${1:-job.sh}" > job.log 2>&1; }
+                passes() { run "$@" || { cat job.log >&2; fail "the run failed"; }; [ -s state/verified ] && [ ! -e state/failed ] || fail "no verified stamp after a clean run"; [ ! -e run/rclone.conf ] || fail "the rclone configuration outlived the run"; }
+                # fails <what the log must name> [script]: the run fails for THAT reason, writes `failed`, leaves `verified` as it was
+                fails() { local why=$1; shift; cp state/verified before; if run "$@"; then cat job.log >&2; fail "the run succeeded ($why expected)"; fi; grep -qi -- "$why" job.log || { cat job.log >&2; fail "the run failed, but not for: $why"; }; [ -s state/failed ] || fail "no failed stamp"; cmp -s before state/verified || fail "a failed run moved the verified stamp"; [ ! -e run/rclone.conf ] || fail "the rclone configuration outlived the failed run"; rm -f state/failed; }
+
+                # 1. the first run: everything, decrypted
+                passes
+                diff -r plain copy || fail "the copy differs from the plain tree"
+                grep -q 'source_files=3 ' state/summary || { cat state/summary >&2; fail "the summary does not count the three files"; }
+                echo "ok   - the first run copies and decrypts every file and writes the verified stamp"
+
+                # 2. the bucket deletes one file, changes another and gains a third: the copy keeps, updates and adds
+                rclone deletefile "seed:library/read me.txt"
+                echo '{"cut": 2, "longer": true}' > plain/projects/demo/edit.json
+                echo new > plain/library/new.txt
+                rclone copy plain/projects seed:projects -q; rclone copy plain/library/new.txt seed:library -q
+                sleep 1; passes
+                [ -f "copy/library/read me.txt" ] || fail "a file the bucket deleted was deleted from the copy"
+                cmp -s plain/projects/demo/edit.json copy/projects/demo/edit.json || fail "a file the bucket changed was not updated"
+                [ -f copy/library/new.txt ] || fail "a new file did not arrive"
+                echo "ok   - a deletion in the bucket never reaches the copy; changes and new files do"
+
+                # 3. fails loud
+                printf 'wrong\n' > cred/secret-access-key; fails 'SignatureDoesNotMatch\|InvalidAccessKeyId\|403'; printf 'examplesecretkey0123456789\n' > cred/secret-access-key
+                echo "ok   - a wrong key fails the run"
+                printf 'other\n' > cred/crypt-password; fails 'decrypt'; printf 'pw\n' > cred/crypt-password
+                echo "ok   - a wrong crypt password fails the run (strict names), not an empty copy"
+                echo plain > served/media/stray.txt; fails 'decrypt'; rm served/media/stray.txt
+                echo "ok   - an object whose name does not decrypt fails the run"
+                sed 's|source-s3:media|source-s3:empty|' job.sh > job-empty.sh
+                fails 'lists no file' job-empty.sh
+                echo "ok   - a bucket that lists nothing while the copy holds files fails the run"
+                sed "s|$PWD/copy|$PWD/copy-2|g" job-empty.sh > job-empty-2.sh; mkdir copy-2
+                passes job-empty-2.sh
+                echo "ok   - an empty bucket into an empty copy is a clean first run"
+                kill $! 2>/dev/null || true
+                echo ok > $out
+              '';
 
           modules-evaluate = pkgs.writeText "nixbackup-host-drvpath" (
             builtins.unsafeDiscardStringContext host.config.system.build.toplevel.drvPath
