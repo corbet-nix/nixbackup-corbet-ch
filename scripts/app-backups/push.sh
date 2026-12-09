@@ -33,6 +33,27 @@ stage=/stage
 mkdir -p "$stage/meta" "$stage/sqlite"
 : >"$stage/meta/sqlite.tsv"
 n=$(jq '.sources | length' "$plan")
+sqlite_copy() { # sqlite_copy SRC OUT: a consistent copy of the SQLite database SRC on the read-only mount
+  local src=$1 out=$2 err before after x
+  # A database in use: SQLite's own read transaction makes the copy consistent.
+  if err=$(sqlite3 "file:$src?mode=ro" ".backup '$out'" 2>&1); then return 0; fi
+  # A WAL database whose app is at rest (scaled to zero) has no connection that keeps its -shm, and a read-only mount cannot create one, so
+  # SQLite refuses mode=ro ("disk I/O error" on JuiceFS). A cleanly closed database is its main file alone (the last connection checkpoints
+  # the WAL and removes it): opened immutable, SQLite reads it without locks or -shm. The file is compared before and after the copy, so an
+  # app that wakes during it makes the copy refused (the next run takes it), never inconsistent.
+  for x in -wal -journal; do
+    [ ! -s "$src$x" ] || die "$src: $err; $src$x is not empty, so the database is in use or was not closed cleanly: no copy"
+  done
+  before=$(stat -c '%s %y %z' "$src")
+  rm -f "$out"
+  sqlite3 "file:$src?mode=ro&immutable=1" ".backup '$out'" || die "$src: the immutable copy failed too"
+  after=$(stat -c '%s %y %z' "$src")
+  for x in -wal -journal; do
+    [ ! -s "$src$x" ] || die "$src: the app wrote during the copy ($src$x appeared): no copy, the next run takes it"
+  done
+  [ "$before" = "$after" ] || die "$src changed during the copy ($before -> $after): no copy, the next run takes it"
+  log "$src: at rest (mode=ro said: $err), copied immutable, unchanged during the copy"
+}
 for i in $(seq 0 $((n - 1))); do
   src=$(jq -c ".sources[$i]" "$plan")
   root=$(jq -r .root <<<"$src")
@@ -46,7 +67,7 @@ for i in $(seq 0 $((n - 1))); do
     [ -n "$db" ] || continue
     out="$stage/sqlite/$into/$db"
     mkdir -p "$(dirname "$out")"
-    sqlite3 "file:$root/$db?mode=ro" ".backup '$out'"
+    sqlite_copy "$root/$db" "$out"
     check=$(sqlite3 "$out" 'PRAGMA integrity_check')
     [ "$check" = ok ] || die "$into/$db: integrity_check of the copy says: $check"
     tables=$(sqlite3 "$out" "select count(*) from sqlite_master where type = 'table'")
