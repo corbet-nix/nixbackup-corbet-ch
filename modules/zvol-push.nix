@@ -6,10 +6,20 @@
 # freeze means anything; with replicated block storage, the Primary): `ConditionPathIsMountPoint`. There it hands one round to znapzend
 # (`--runonce=<dataset>`), whose plan this module writes on the dataset first:
 #   pre_znap_cmd   fsfreeze --freeze <mountpoint>   (the journal is flushed and the filesystem quiet for the length of `zfs snapshot`)
-#   post_znap_cmd  fsfreeze --unfreeze <mountpoint> (and the unit's ExecStopPost thaws it whatever happened in between)
-#   destination    <host alias>:<destination root>/<name>, sent raw (`zfs send -w`: no recompression; a fresh destination is created by
-#                  the receive itself), only the newest snapshot since the last common one (`--skipIntermediates`: a foreign snapshot
-#                  of the dataset, e.g. another job's, never travels), received unmounted.
+#   post_znap_cmd  fsfreeze --unfreeze <mountpoint> (and the unit's ExecStopPost thaws it if a round died in between)
+#   destination    <host alias>:<destination root>/<name>, sent raw (`zfs send -w`: no recompression), only the newest snapshot since
+#                  the last common one (`--skipIntermediates`: a foreign snapshot of the dataset, e.g. another job's, never travels),
+#                  received unmounted.
+# znapzend 0.23 never creates a destination for a raw send: it skips a missing one with a warning and exits 0 (and its --autoCreation
+# would make a filesystem, while the source is a volume). So the unit's round is a script around it:
+#   1. note the time, run znapzend's round;
+#   2. find this round's snapshot (the newest of the dataset in znapzend's name format, created at or after that time; none = the
+#      freeze or the snapshot failed: the unit fails);
+#   3. no destination yet: the first round sends that snapshot in full (`zfs send -w <snap> | ssh <alias> zfs recv -u <dst>`), which
+#      creates the volume under the node's subtree (the receiver's parent exists, its `zfs allow` grants create and receive);
+#   4. the unit fails unless <dst>@<that snapshot> exists on the receiver: a unit that succeeds means the snapshot arrived.
+# A clean round thaws in post_znap_cmd, so the ExecStopPost thaw finds nothing frozen; it stays quiet on exactly that answer
+# (EINVAL, "not frozen") and reports any other one.
 # znapzend does the snapshot, the incremental send and both retentions; this module adds the freeze, the primary-only condition and the
 # declared plan (see README "Deliberately out of scope": nixbackup still schedules nothing of znapzend's own beyond this one round).
 # Each sender keeps its own chain (its own destination subtree): when the mounting node changes, the new node continues from the last
@@ -25,6 +35,38 @@ let
   cfg = config.nixbackup.zvolPush;
   zfs = config.boot.zfs.package;
   fsfreeze = "${pkgs.util-linux}/bin/fsfreeze";
+  # the znapzend snapshot name of zetup's tsformat (%Y-%m-%d-%H%M%S)
+  snapPattern = "@[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{6}$";
+  round = name: s: pkgs.writeShellScript "zvol-push-${name}" ''
+    set -uo pipefail
+    ds=${lib.escapeShellArg s.dataset}
+    dst=${lib.escapeShellArg "${cfg.destinationRoot}/${name}"}
+    alias=${lib.escapeShellArg cfg.hostAlias}
+    start=$(date +%s)
+    ${pkgs.znapzend}/bin/znapzend --logto=syslog::daemon --loglevel=info --runonce="$ds" \
+      --features=recvu,sendRaw --autoCreation --skipIntermediates --skipOnPreSnapCmdFail
+    zrc=$?
+    snap=$(zfs list -H -o name -t snapshot -s creation -d 1 "$ds" | grep -E '${snapPattern}' | tail -n 1)
+    [ -n "$snap" ] || { echo "zvol-push ${name}: $ds has no znapzend snapshot" >&2; exit 1; }
+    created=$(zfs get -Hp -o value creation "$snap")
+    [ "$created" -ge "$start" ] || { echo "zvol-push ${name}: no snapshot this round (the newest, $snap, is older; znapzend exit $zrc)" >&2; exit 1; }
+    tag=''${snap#*@}
+    if ! ssh "$alias" zfs list -H -o name "$dst" >/dev/null 2>&1; then
+      echo "zvol-push ${name}: $alias:$dst does not exist: first round, sending $snap in full"
+      zfs send -w "$snap" | ssh "$alias" zfs recv -u "$dst" || { echo "zvol-push ${name}: the full send of $snap failed" >&2; exit 1; }
+    fi
+    ssh "$alias" zfs list -H -o name -t snapshot "$dst@$tag" >/dev/null || { echo "zvol-push ${name}: $alias:$dst@$tag did not arrive (znapzend exit $zrc)" >&2; exit 1; }
+    [ "$zrc" = 0 ] || { echo "zvol-push ${name}: $dst@$tag arrived, but znapzend exited $zrc" >&2; exit 1; }
+    echo "zvol-push ${name}: $alias:$dst@$tag arrived"
+  '';
+  thaw = name: s: pkgs.writeShellScript "zvol-push-${name}-thaw" ''
+    out=$(${fsfreeze} --unfreeze ${lib.escapeShellArg s.mountpoint} 2>&1)
+    case $?:$out in
+      0:*) echo "zvol-push ${name}: ${s.mountpoint} was still frozen after the round: thawed" >&2 ;;
+      *"Invalid argument"*) ;;
+      *) echo "zvol-push ${name}: thawing ${s.mountpoint}: $out" >&2; exit 1 ;;
+    esac
+  '';
   zetup = name: s: pkgs.writeText "zvol-push-${name}.zetup" ''
     dst_home=${cfg.hostAlias}:${cfg.destinationRoot}/${name}
     dst_home_plan=${cfg.destinationPlan}
@@ -91,13 +133,13 @@ in
         after = s.after ++ [ "network-online.target" ];
         wants = [ "network-online.target" ];
         unitConfig.ConditionPathIsMountPoint = s.mountpoint;
-        path = [ zfs pkgs.openssh pkgs.coreutils pkgs.util-linux ];
+        path = [ zfs pkgs.openssh pkgs.coreutils pkgs.util-linux pkgs.gnugrep ];
         serviceConfig = {
           Type = "oneshot";
           ExecStartPre = "${pkgs.znapzend}/bin/znapzendzetup import --write ${s.dataset} ${zetup name s}";
-          ExecStart = "${pkgs.znapzend}/bin/znapzend --logto=syslog::daemon --loglevel=info --runonce=${s.dataset} --features=recvu,sendRaw --autoCreation --skipIntermediates --skipOnPreSnapCmdFail";
-          # whatever failed in between, the filesystem must not stay frozen (a second thaw fails harmlessly)
-          ExecStopPost = "-${fsfreeze} --unfreeze ${s.mountpoint}";
+          ExecStart = round name s;
+          # whatever failed in between, the filesystem must not stay frozen
+          ExecStopPost = thaw name s;
         };
       })
       cfg.streams;
