@@ -253,6 +253,11 @@ Mirrors IMAP mailboxes to Maildir with mbsync and CalDAV/CardDAV collections to
 monthly full copy. Success is two stamp files (`state/stamp-daily`,
 `state/stamp-full`) suitable for `monitor` targets of kind `stampfile`.
 
+Every mailbox the login can list is mirrored (`Patterns *`), including folders of
+other accounts that the server shares with the login and lists under its shared
+namespace; containers marked `\NoSelect` are skipped. Calendar and address-book
+collections are those below each account's DAV homes.
+
 | option | type | default | purpose |
 |---|---|---|---|
 | `nixbackup.mailExport.enable` | bool | `false` | Enable the export users, services and timers. |
@@ -262,6 +267,7 @@ monthly full copy. Success is two stamp files (`state/stamp-daily`,
 | `nixbackup.mailExport.group` | string | `"mailexport"` | Group of that user. |
 | `nixbackup.mailExport.imap.host` | string | required (no default) | IMAP server (implicit TLS). |
 | `nixbackup.mailExport.imap.port` | port | `993` | IMAPS port. |
+| `nixbackup.mailExport.imap.pipelineDepth` | null or positive int | `null` | mbsync `PipelineDepth`; null keeps isync's default (unlimited). `1` sends one command at a time, for servers that mishandle pipelined commands. |
 | `nixbackup.mailExport.dav.baseUrl` | string | required (no default) | CalDAV/CardDAV base URL with a trailing slash. |
 | `nixbackup.mailExport.dav.calendarPath` | string | `"cal/@ACCOUNT@/"` | Calendar home relative to `baseUrl`. |
 | `nixbackup.mailExport.dav.contactPath` | string | `"card/@ACCOUNT@/"` | Address-book home relative to `baseUrl`. |

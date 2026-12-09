@@ -169,6 +169,7 @@ in
     enable = true;
     rootDir = "/mnt/files-backup/mail";
     imap.host = "imap.example.org";
+    imap.pipelineDepth = 1; # one command at a time, for servers that mishandle pipelined commands
     dav.baseUrl = "https://mail.example.org/dav/";
     loginTemplate = "@ACCOUNT@%mailexport";
     passwordFile = "/run/secrets/mail-export-password";

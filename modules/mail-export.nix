@@ -185,6 +185,7 @@ let
       User $login
       PassCmd "cat $cred"
       TLSType IMAPS
+      ${lib.optionalString (cfg.imap.pipelineDepth != null) "PipelineDepth ${toString cfg.imap.pipelineDepth}"}
 
       IMAPStore src-remote
       Account src
@@ -249,9 +250,11 @@ let
       fileext = ".vcf"
       EOF
           # discover lists the server's collections (a new calendar appears here), sync copies them. discover asks "Should vdirsyncer attempt to
-          # create it?" for every collection that has no local directory yet (every one on the first run): `yes` answers it; `|| true` keeps the
-          # SIGPIPE of `yes` out of pipefail, so the status of the pipeline is vdirsyncer's own
-          { { yes || true; } | vdirsyncer -c "$work/vdirsyncer.conf" discover \
+          # create it?" for every collection that has no local directory yet (every one on the first run) and has no option to skip the question:
+          # `yes` answers it. With `collections = ["from a"]` the question is only ever asked for the local side, so the answer never creates
+          # anything on the server. `yes` dies of SIGPIPE when vdirsyncer exits: `2>/dev/null` drops its "Broken pipe" message and `|| true`
+          # keeps that exit out of pipefail, so the status of the pipeline is vdirsyncer's own
+          { { yes 2>/dev/null || true; } | vdirsyncer -c "$work/vdirsyncer.conf" discover \
               && vdirsyncer -c "$work/vdirsyncer.conf" sync </dev/null; } || failed="$failed $dir(dav)"
         fi
       }
@@ -372,6 +375,16 @@ in
         type = lib.types.port;
         default = 993;
         description = "IMAPS port.";
+      };
+      pipelineDepth = lib.mkOption {
+        type = lib.types.nullOr lib.types.ints.positive;
+        default = null;
+        example = 1;
+        description = ''
+          mbsync `PipelineDepth`: how many IMAP commands may be in flight at once. Null keeps isync's
+          default (unlimited). 1 sends the next command only after the previous one completed, for
+          servers that mishandle pipelined commands.
+        '';
       };
     };
 

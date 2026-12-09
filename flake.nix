@@ -1174,11 +1174,12 @@
             else
               throw "nixbackup.snapperBackup: expected the rendered JSON's target-path to be targetPathPrefix/targetSubvolume, ssh-host to be targetHost, and target-<tool>-bin keys to have no doubled -bin-bin suffix, got:\n${text}";
 
-          # 11. The mail export's first run on a real server failed on two things no evaluation sees (2026-12-09): isync read the whole
-          #     generated mbsyncrc as ONE IMAPAccount section (a section ends at a blank line), and vdirsyncer's discover stopped at
+          # 11. What only the real tools see, not an evaluation: isync ends a section at a blank line (without one it reads the whole
+          #     generated mbsyncrc as ONE IMAPAccount section and refuses every later keyword), and vdirsyncer's discover stops at
           #     "Should vdirsyncer attempt to create it? [y/N]" for the first local collection (no tty, answer EOF = no). Here the
-          #     rendered job script's own mbsyncrc goes through the real isync parser (a refused file never reaches the connect), and
-          #     the script's discover step is fed `yes` against a stand-in server directory with the real vdirsyncer.
+          #     rendered job script's own mbsyncrc, with the example host's `imap.pipelineDepth`, goes through the real isync parser
+          #     (a refused file never reaches the connect), and the script's discover step is fed `yes` against a stand-in server
+          #     directory with the real vdirsyncer.
           mail-export-first-run =
             let
               scriptPath = builtins.head (lib.splitString " " host.config.systemd.services.nixbackup-mail-export-daily.serviceConfig.ExecStart);
@@ -1200,10 +1201,11 @@
                 mbsync -c mbsyncrc src > mbsync.log 2>&1 || true
                 if grep -q "is not recognized\|Unknown\|unknown" mbsync.log; then echo "FAIL - isync refuses the generated mbsyncrc:" >&2; cat mbsync.log >&2; exit 1; fi
                 grep -q "Cannot connect\|No working address" mbsync.log || { echo "FAIL - isync did not get as far as connecting:" >&2; cat mbsync.log >&2; exit 1; }
-                echo "ok   - isync accepts the generated mbsyncrc"
+                grep -qx "PipelineDepth 1" mbsyncrc || { echo "FAIL - imap.pipelineDepth = 1 is not in the IMAPAccount section:" >&2; cat mbsyncrc >&2; exit 1; }
+                echo "ok   - isync accepts the generated mbsyncrc, PipelineDepth included"
 
                 # 2. the discover step of the script, and the same call against a stand-in server directory
-                grep -q 'yes || true; } | vdirsyncer -c "\$work/vdirsyncer.conf" discover' "$scriptPath" \
+                grep -q 'yes 2>/dev/null || true; } | vdirsyncer -c "\$work/vdirsyncer.conf" discover' "$scriptPath" \
                   || { echo "FAIL - the script's discover is not fed an answer for the create prompt" >&2; exit 1; }
                 mkdir -p remote/default local status
                 printf 'BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//x//x//EN\nBEGIN:VEVENT\nUID:a1\nDTSTAMP:20261201T000000Z\nDTSTART:20261201T100000Z\nSUMMARY:t\nEND:VEVENT\nEND:VCALENDAR\n' > remote/default/a1.ics
@@ -1227,8 +1229,9 @@
                 path = "$PWD/local"
                 fileext = ".ics"
                 CONF
-                bash -c 'set -o errexit -o nounset -o pipefail; { yes || true; } | vdirsyncer -c vdirsyncer.conf discover && vdirsyncer -c vdirsyncer.conf sync </dev/null' > vdirsyncer.log 2>&1 \
+                bash -c 'set -o errexit -o nounset -o pipefail; { yes 2>/dev/null || true; } | vdirsyncer -c vdirsyncer.conf discover && vdirsyncer -c vdirsyncer.conf sync </dev/null' > vdirsyncer.log 2>&1 \
                   || { echo "FAIL - vdirsyncer discover/sync with the answered prompt:" >&2; cat vdirsyncer.log >&2; exit 1; }
+                ! grep -q "Broken pipe" vdirsyncer.log || { echo "FAIL - the answering yes still reports its broken pipe:" >&2; cat vdirsyncer.log >&2; exit 1; }
                 [ -s local/default/a1.ics ] || { echo "FAIL - the first run copied nothing:" >&2; cat vdirsyncer.log >&2; exit 1; }
                 echo "ok   - a first discover creates the local collection and the sync copies the event"
                 echo ok > $out
