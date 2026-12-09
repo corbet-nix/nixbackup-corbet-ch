@@ -210,27 +210,39 @@ A run:
    differs, or whose object carries no MD5, is dropped and downloaded in step 1.
 1. `rclone copy` from the bucket into `destination`. The copy only adds or
    updates: a file deleted from the bucket stays in the copy, a file changed in
-   the bucket is replaced. Nothing in `destination` is ever deleted.
-2. `rclone check --one-way --size-only`: every file of the bucket must be in the
-   copy with its size. With crypt, rclone authenticates every block of an object
-   while it decrypts it, so a file that arrived with its full size is the file
-   that was uploaded.
-3. The file and byte counts of both sides, and of the files taken from the
-   cache, go to the journal and to `/var/lib/nixbackup-rclone-copy/<name>/summary`.
+   the bucket is replaced. Nothing in `destination` is ever deleted. The copy's
+   report (`--combined`) names every file of the bucket with what the copy
+   found: unchanged (same size and modification time), new, or replaced.
+2. The proof. Every file that arrived in this run (new or replaced) is compared
+   with its object in the bucket, and so is every file that an earlier failed
+   run left unproven (`unproven` in the state directory, kept until proven).
+   - With crypt, `rclone cryptcheck` encrypts the local file with the nonce of
+     the object and compares the MD5 of the result with the object's MD5.
+   - Without crypt, `rclone check` compares the MD5 of both sides.
+   - An object that carries no MD5 is downloaded again and compared byte by byte
+     (`rclone check --download`).
+
+   A file that differs fails the run and stays unproven. A file the copy found
+   unchanged was proven in the run in which it arrived.
+3. The file and byte counts of both sides, of the files taken from the cache, and
+   of the files proven and re-read go to the journal and to
+   `/var/lib/nixbackup-rclone-copy/<name>/summary`.
 
 The job lists the bucket on every run, by design. Clients upload to the bucket
 directly, not through the host that runs the job, so the host does not see
 what arrived. S3 stores without bucket notifications send no event to wait for.
-A listing is then the only way to learn what is new. Steps 1 to 3 each list the
+A listing is then the only way to learn what is new. Steps 1 and 3 each list the
 bucket once with `--fast-list` (one recursive listing at 1000 keys per
-request): about `3 × ceil(objects / 1000)` list requests per run, and nothing
-else is listed. Step 0 adds one HEAD and one ranged GET per staged file. The
+request): about `2 × ceil(objects / 1000)` list requests per run, and nothing
+else is listed. Steps 0 and 2 add one HEAD and one ranged GET per file they
+prove, and step 2 one full GET per arrived object without MD5. The
 verification processes (`cryptcheck`, `check`) run at idle CPU and IO priority;
 the copies run at the unit's normal priority.
 
 The run fails, and writes `/var/lib/nixbackup-rclone-copy/<name>/failed` instead
 of `verified` (both a bare epoch), when `destination` is not a mount point
-(`requireMountpoint`), when rclone reports any error, when a name in the bucket
+(`requireMountpoint`), when rclone reports any error, when a file that arrived
+differs from its object in the bucket, when a name in the bucket
 cannot be decrypted (crypt `strict_names`: a wrong password or a foreign object
 is an error, not a skipped file), or when the bucket lists no file while the
 copy holds files (`allowEmptySource`). With `vfsCache` it also fails, and
@@ -544,7 +556,7 @@ modules and execute it against mocks. The complete set:
 |---|---|
 | `tree-rule` | `lib.tree.mirror` and `lib.tree.copy` derive the expected paths, `masterPath` refuses a pool, and `violations` returns exactly the expected list for a fixture catalog. |
 | `files-pull-verifies` | A `filesPull` job builds a timer; its script compares remote `sha256sum` output with the copy, pins `StrictHostKeyChecking=yes`, uses `set -euo pipefail`, and a `..` path fails the build. |
-| `rclone-copy-behaviour` | Executes a rendered `rcloneCopy` job script against `rclone serve s3` on loopback, serving a bucket written through rclone crypt: the first run copies and decrypts every file and writes `verified`; a file the bucket deleted stays, a changed file is updated, a new file arrives; a wrong key, a wrong crypt password, an object whose name does not decrypt, and an empty bucket over a non-empty copy each fail the run for that reason, write `failed` and leave `verified` unchanged; an empty bucket into an empty copy passes. The rclone configuration never outlives a run. |
+| `rclone-copy-behaviour` | Executes a rendered `rcloneCopy` job script against `rclone serve s3` on loopback, serving a bucket written through rclone crypt: the first run copies and decrypts every file, proves each against its object and writes `verified`; a file the bucket deleted stays, a changed file is updated and a new file arrives, each proven; a file left unproven by a failed run is proven by the next run, and a copy that differs from its object (same size and modification time, other bytes) fails the run and stays unproven; objects served without MD5 are downloaded again and compared byte by byte; no clean run logs an `ERROR`; a wrong key, a wrong crypt password, an object whose name does not decrypt, and an empty bucket over a non-empty copy each fail the run for that reason, write `failed` and leave `verified` unchanged; an empty bucket into an empty copy passes. The rclone configuration never outlives a run. |
 | `rclone-copy-cache-seed` | Runs the seed step and the job of a `vfsCache` job against `rclone serve s3` and a VFS cache laid out as rclone writes it. A complete, uploaded item is proven and taken without a download. Dirty, partial and corrupted items are downloaded; the corrupted one is staged, fails `cryptcheck` and is dropped. Only the named remote directory of the cache is read; unnamed, a cache of several remotes gives nothing. A second run takes nothing. Against a server that sends no MD5, nothing is taken. A staging directory holding foreign files fails the run and loses nothing. The leftovers of an interrupted run are cleared. |
 | `modules-evaluate` | All `nixosModules` plus `modules/snapper-backup.nix` evaluate together on `examples/host/configuration.nix`. |
 | `interval-timers-rearm-after-activation` | The monitor, destinations and autobootstrap timers seed `OnActiveSec`, use `OnUnitActiveSec`, and carry no `OnBootSec` or `Persistent`. |

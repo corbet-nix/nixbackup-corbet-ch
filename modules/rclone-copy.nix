@@ -13,25 +13,28 @@
 #      no MD5, is deleted from the stage and downloaded in step 1. A file already in the copy is never taken from the cache.
 #   1. `rclone copy` from the bucket into `destination`. The copy only ever ADDS or UPDATES: a file deleted from the bucket stays
 #      here, a file changed in the bucket is replaced here. Nothing in `destination` is ever deleted, so a clean-up of the bucket
-#      never reaches the copy. Interrupted downloads go to temporary names and never appear under a file's real name.
-#   2. `rclone check --one-way --size-only` of the bucket against the copy: every file of the bucket must be here with its size.
-#      Content is proven by the transfer itself: rclone crypt authenticates every 64 KiB block of an object as it decrypts it, so a
-#      file that arrived with its full size is the file that was uploaded (and a file taken from the cache was proven in step 0).
-#      Files that exist only here (deleted from the bucket) are not an error. Without `crypt` rclone compares whatever hash both
-#      sides share during the copy.
-#   3. The counts of both sides (files and bytes of the bucket, files and bytes of the copy, files taken from the cache) go to the
-#      journal and to `<stateDir>/summary`.
+#      never reaches the copy. Interrupted downloads go to temporary names and never appear under a file's real name. Its report
+#      (--combined) names EVERY file of the bucket with what the copy found: "=" here with the same size and modification time,
+#      "+" new, "*" replaced ("-": only here, kept). Any other line (an error, or a name with a line break) fails the run.
+#   2. The proof: every file that arrived (new or replaced), and every file an earlier failed run left unproven
+#      (`<stateDir>/unproven`, kept until proven), is compared with its object in the bucket. With crypt, `rclone cryptcheck`
+#      encrypts the local file with the nonce of the object (read from its 32-byte header) and compares the result's MD5 with the
+#      object's MD5; without crypt, `rclone check` compares the MD5 of both sides. An object that carries no MD5 is downloaded again
+#      and compared byte by byte (`rclone check --download`). A file that differs fails the run and stays unproven. A file the
+#      copy found unchanged ("=") was proven in the run it arrived in, and has the same size and modification time as its object.
+#   3. The counts of both sides (files and bytes of the bucket, files and bytes of the copy, files taken from the cache, files
+#      proven and files re-read in full) go to the journal and to `<stateDir>/summary`.
 #
-# LISTING. Steps 1, 2 and 3 each list the bucket once, with --fast-list (one recursive listing, 1000 keys per request, instead of
-# one listing per directory): about 3 x ceil(objects / 1000) list requests per run. Step 0 adds one HEAD and one ranged GET (the
-# 32-byte crypt header) per file taken from the cache.
+# LISTING. Steps 1 and 3 each list the bucket once, with --fast-list (one recursive listing, 1000 keys per request, instead of
+# one listing per directory): about 2 x ceil(objects / 1000) list requests per run. Steps 0 and 2 add one HEAD and one ranged GET
+# (the 32-byte crypt header) per file they prove, and step 2 one full GET per arrived object without MD5.
 #
-# PRIORITY. The verification processes (cryptcheck, check) run at idle CPU and IO priority (nice 19, SCHED_IDLE, IO class idle),
+# PRIORITY. The verification processes (cryptcheck, check --download) run at idle CPU and IO priority (nice 19, SCHED_IDLE, IO class idle),
 # like nixbackup's other verifiers; the copies (cache and download) run at the unit's normal priority.
 #
 # FAILS LOUD. The run fails, and writes `<stateDir>/failed` (a bare epoch) instead of `<stateDir>/verified`, when:
 #   - `destination` is not a mount point (requireMountpoint): a dataset that failed to mount is never written through;
-#   - rclone reports any error in the copy or the check (rclone's exit code);
+#   - rclone reports any error in the copy or the proof (rclone's exit code), or a file that arrived differs from its object;
 #   - a name in the bucket cannot be decrypted (crypt `strict_names`: a wrong password or a foreign object is an error, never a
 #     silently skipped file);
 #   - the bucket lists no file while the copy holds files (a wrong bucket, prefix or key that still lists), unless allowEmptySource;
@@ -288,10 +291,14 @@ let
           pkgs.findutils
           pkgs.gawk
           pkgs.gnugrep
+          pkgs.gnused
           pkgs.jq
           pkgs.util-linux
         ]
       }
+      # every rclone call names a configuration (the job's file with --config; /dev/null for `rclone obscure`), so rclone never
+      # searches a home directory or a configuration file of its own
+      export RCLONE_CONFIG=/dev/null
       unit=${esc (unitOf name)}
       dest=${esc j.destination}
       state="$STATE_DIRECTORY"
@@ -402,8 +409,9 @@ let
         echo "$unit: taken from the cache: $seeded files ($seeded_bytes bytes), proven against the bucket; not taken: $rejected"
       ''}
 
-      # 1. the copy: adds and updates, never deletes
-      rc_ copy "$src" "$dest" --fast-list --log-level INFO --stats-one-line --stats 5m \
+      # 1. the copy: adds and updates, never deletes; its report names every file of the bucket and what the copy found
+      rm -f "$run/copy.combined"
+      rc_ copy "$src" "$dest" --fast-list --combined "$run/copy.combined" --log-level INFO --stats-one-line --stats 5m \
         ${
           lib.optionalString (j.transfers != null) "--transfers ${toString j.transfers}"
         } ${lib.escapeShellArgs j.extraArgs} \
@@ -412,9 +420,42 @@ let
         [ ! -e "$stage" ] || fail "the bucket holds ${stageName}, the name this job reserves for its staging directory; rename it in the bucket"
       ''}
 
-      # 2. the proof: every file of the bucket is here with its size
-      idle rclone --config "$conf" --cache-dir "$run/cache" check "$src" "$dest" --fast-list --one-way --size-only --log-level NOTICE \
-        || fail "rclone check: the copy lacks files of the bucket or holds them with another size (exit $?)"
+      # 2. the proof of what arrived: compared with its object in the bucket (see the module header)
+      [ -f "$run/copy.combined" ] || fail "rclone copy wrote no report"
+      if grep -qv '^[=+*-] ' "$run/copy.combined"; then
+        grep -v '^[=+*-] ' "$run/copy.combined" | head -20 >&2
+        fail "the copy report holds lines that are no file result (an error, or a name with a line break)"
+      fi
+      unproven="$state/unproven"
+      # what arrived is unproven until the proof below passed, also when this run fails before it
+      { [ ! -f "$unproven" ] || cat "$unproven"; sed -n 's/^[+*] //p' "$run/copy.combined"; } | LC_ALL=C sort -u > "$state/.unproven.tmp"
+      mv -f "$state/.unproven.tmp" "$unproven"
+      # only what the bucket still holds can be compared (a file it deleted since stays in the copy, with nothing to prove against)
+      sed -n 's/^[=+*] //p' "$run/copy.combined" | LC_ALL=C sort -u > "$run/in-bucket"
+      LC_ALL=C comm -12 "$unproven" "$run/in-bucket" > "$run/prove"
+      proven=0 reread=0
+      if [ -s "$run/prove" ]; then
+        rm -f "$run/prove.combined" "$run/prove.log"
+        idle rclone --config "$conf" --cache-dir "$run/cache" ${if j.crypt != null then "cryptcheck" else "check"} "$dest" "$src" --one-way \
+            --files-from-raw "$run/prove" --combined "$run/prove.combined" --use-json-log --log-level DEBUG --log-file "$run/prove.log"
+        rcp=$?
+        if [ "$rcp" != 0 ] || [ "$(grep -c '^= ' "$run/prove.combined")" != "$(wc -l < "$run/prove")" ]; then
+          grep -v '^= ' "$run/prove.combined" | head -20 >&2
+          jq -r 'select(.level == "error") | "\(.object // "-"): \(.msg)"' "$run/prove.log" 2>/dev/null | head -20 >&2
+          fail "the proof failed (exit $rcp): files that arrived differ from their objects in the bucket, or were not compared; they stay unproven"
+        fi
+        # an object without MD5 matched without a comparison: downloaded again and compared byte by byte
+        jq -r 'select(.msg == "OK - could not check hash") | .object' "$run/prove.log" > "$run/reread"
+        if [ -s "$run/reread" ]; then
+          idle rclone --config "$conf" --cache-dir "$run/cache" check "$src" "$dest" --download --one-way --files-from-raw "$run/reread" \
+              --log-level NOTICE \
+            || fail "files that arrived differ from their objects in the bucket (compared byte by byte: their objects carry no MD5); they stay unproven"
+          reread=$(wc -l < "$run/reread")
+        fi
+        proven=$(wc -l < "$run/prove")
+      fi
+      : > "$unproven"
+      echo "$unit: proven against the bucket: $proven files that arrived ($reread of them downloaded again and compared byte by byte: no MD5)"
 
       # 3. the counts of both sides
       size=$(rc_ size "$src" --fast-list --json) || fail "rclone size failed"
@@ -428,8 +469,8 @@ let
             ''fail "the bucket lists no file while the copy holds $dst_files: a wrong bucket, prefix or key? (allowEmptySource accepts it)"''
         }
       fi
-      printf 'source_files=%s source_bytes=%s copy_files=%s copy_bytes=%s cache_files=%s cache_bytes=%s\n' \
-        "$src_files" "$src_bytes" "$dst_files" "$dst_bytes" "$seeded" "$seeded_bytes" | tee "$state/summary"
+      printf 'source_files=%s source_bytes=%s copy_files=%s copy_bytes=%s cache_files=%s cache_bytes=%s proven_files=%s reread_files=%s\n' \
+        "$src_files" "$src_bytes" "$dst_files" "$dst_bytes" "$seeded" "$seeded_bytes" "$proven" "$reread" | tee "$state/summary"
       ok=1
       echo "$unit: copy complete and verified"
     '';

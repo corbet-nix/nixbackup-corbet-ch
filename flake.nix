@@ -341,7 +341,7 @@
                 mkdir copy
                 # the job as systemd starts it: nothing of this shell's environment, only the unit's directories
                 run() { [ ! -d run ] || rm -r run; mkdir run; env -i HOME="$PWD" STATE_DIRECTORY="$PWD/state" RUNTIME_DIRECTORY="$PWD/run" CREDENTIALS_DIRECTORY="$PWD/cred" ${pkgs.bash}/bin/bash "''${1:-job.sh}" > job.log 2>&1; }
-                passes() { run "$@" || { cat job.log >&2; fail "the run failed"; }; [ -s state/verified ] && [ ! -e state/failed ] || fail "no verified stamp after a clean run"; [ ! -e run/rclone.conf ] || fail "the rclone configuration outlived the run"; }
+                passes() { run "$@" || { cat job.log >&2; fail "the run failed"; }; [ -s state/verified ] && [ ! -e state/failed ] || fail "no verified stamp after a clean run"; [ ! -e run/rclone.conf ] || fail "the rclone configuration outlived the run"; ! grep -q ERROR job.log || { cat job.log >&2; fail "a clean run logged an ERROR"; }; [ ! -s state/unproven ] || fail "a clean run left files unproven"; }
                 # fails <what the log must name> [script]: the run fails for THAT reason, writes `failed`, leaves `verified` as it was
                 fails() { local why=$1; shift; cp state/verified before; if run "$@"; then cat job.log >&2; fail "the run succeeded ($why expected)"; fi; grep -qi -- "$why" job.log || { cat job.log >&2; fail "the run failed, but not for: $why"; }; [ -s state/failed ] || fail "no failed stamp"; cmp -s before state/verified || fail "a failed run moved the verified stamp"; [ ! -e run/rclone.conf ] || fail "the rclone configuration outlived the failed run"; rm -f state/failed; }
 
@@ -349,7 +349,8 @@
                 passes
                 diff -r plain copy || fail "the copy differs from the plain tree"
                 grep -q 'source_files=3 ' state/summary || { cat state/summary >&2; fail "the summary does not count the three files"; }
-                echo "ok   - the first run copies and decrypts every file and writes the verified stamp"
+                grep -q 'proven against the bucket: 3 files that arrived (0 of them' job.log || { cat job.log >&2; fail "the three files that arrived were not proven"; }
+                echo "ok   - the first run copies and decrypts every file, proves each against its object, and writes the verified stamp"
 
                 # 2. the bucket deletes one file, changes another and gains a third: the copy keeps, updates and adds
                 rclone deletefile "seed:library/read me.txt"
@@ -360,7 +361,33 @@
                 [ -f "copy/library/read me.txt" ] || fail "a file the bucket deleted was deleted from the copy"
                 cmp -s plain/projects/demo/edit.json copy/projects/demo/edit.json || fail "a file the bucket changed was not updated"
                 [ -f copy/library/new.txt ] || fail "a new file did not arrive"
-                echo "ok   - a deletion in the bucket never reaches the copy; changes and new files do"
+                grep -q 'proven against the bucket: 2 files that arrived' job.log || { cat job.log >&2; fail "the changed and the new file were not proven"; }
+                echo "ok   - a deletion in the bucket never reaches the copy; changes and new files do, each proven"
+
+                # 3. a file that arrived but was not proven (an earlier run failed) is proven by the next run; one that differs fails it
+                #    and stays unproven (here: same size and modification time as its object, other bytes, so the copy calls it equal)
+                t=copy/recordings/cam-a/take-1.mp4; touch -r "$t" mtime-ref
+                printf 'X' | dd of="$t" bs=1 seek=1000 conv=notrunc status=none; touch -r mtime-ref "$t"
+                printf 'recordings/cam-a/take-1.mp4\n' > state/unproven
+                fails 'proof failed'
+                grep -qx 'recordings/cam-a/take-1.mp4' state/unproven || fail "a file that failed its proof is no longer unproven"
+                cp plain/recordings/cam-a/take-1.mp4 "$t"; touch -r mtime-ref "$t"
+                passes
+                grep -q 'proven against the bucket: 1 files that arrived' job.log || { cat job.log >&2; fail "the unproven file was not proven by the next run"; }
+                echo "ok   - a file left unproven by a failed run is proven by the next run; one that differs fails the run and stays unproven"
+
+                # 4. objects without MD5 (served with no ETag hash): what arrives is downloaded again and compared byte by byte
+                rclone serve s3 --auth-key exampleaccesskey,examplesecretkey0123456789 --addr 127.0.0.1:18081 --dir-cache-time 0s --etag-hash "" served > serve-nomd5.log 2>&1 &
+                for _ in $(seq 100); do (exec 3<>/dev/tcp/127.0.0.1/18081) 2>/dev/null && break; sleep 0.1; done
+                mkdir copy-nomd5 state-nomd5
+                sed "s|$PWD/copy|$PWD/copy-nomd5|g; s|127.0.0.1:18080|127.0.0.1:18081|g" job.sh > job-nomd5.sh
+                grep -q '127.0.0.1:18081' job-nomd5.sh || fail "the no-MD5 job does not point at the no-MD5 server"
+                mv state state-md5; mv state-nomd5 state
+                passes job-nomd5.sh
+                grep -q 'proven against the bucket: 3 files that arrived (3 of them downloaded again' job.log || { cat job.log >&2; fail "objects without MD5 were not compared byte by byte"; }
+                for f in recordings/cam-a/take-1.mp4 projects/demo/edit.json library/new.txt; do cmp -s "plain/$f" "copy-nomd5/$f" || fail "copy-nomd5/$f differs"; done
+                mv state state-nomd5; mv state-md5 state
+                echo "ok   - objects without MD5 are downloaded again and compared byte by byte"
 
                 # 3. fails loud
                 printf 'wrong\n' > cred/secret-access-key; fails 'SignatureDoesNotMatch\|InvalidAccessKeyId\|403'; printf 'examplesecretkey0123456789\n' > cred/secret-access-key
