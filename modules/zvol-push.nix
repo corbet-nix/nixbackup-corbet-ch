@@ -68,7 +68,9 @@ in
   };
 
   config = lib.mkIf cfg.enable {
-    environment.etc."ssh/ssh_config.d/50-zvol-push.conf".text = ''
+    # NixOS's /etc/ssh/ssh_config includes no ssh_config.d/*.conf, so the alias goes into ssh_config itself (a snippet there was never read:
+    # every round failed with "Could not resolve hostname", 2026-12-09).
+    programs.ssh.extraConfig = ''
       Host ${cfg.hostAlias}
         HostName ${cfg.hostName}
         User ${cfg.user}
