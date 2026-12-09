@@ -242,7 +242,7 @@ in
       description = "Verify the arrived per-app backups (idle priority: never takes performance from the host's own work)";
       restartIfChanged = false;
       stopIfChanged = false;
-      path = [ zfs pkgs.coreutils pkgs.findutils pkgs.gawk pkgs.gnused pkgs.jq pkgs.sqlite pkgs.util-linux pkgs.systemd pkgs.xfsprogs pkgs.e2fsprogs ];
+      path = [ zfs pkgs.coreutils pkgs.diffutils pkgs.findutils pkgs.gawk pkgs.gnused pkgs.jq pkgs.sqlite pkgs.util-linux pkgs.systemd pkgs.xfsprogs pkgs.e2fsprogs ];
       serviceConfig = idle // { Type = "oneshot"; ExecStart = "${pkgs.bash}/bin/bash ${scripts}/verify.sh ${verifyItems} ${cfg.stateDir}"; };
     };
   };
