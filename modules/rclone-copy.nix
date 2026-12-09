@@ -5,22 +5,38 @@
 # Each job copies the bucket's files into `destination`, decrypted when `crypt` is set, so the copy opens without rclone, the
 # bucket or its keys. One run per schedule (nixbackup-rclone-copy-<name>.service and its timer):
 #
+#   0. Optional, with `vfsCache` (crypt only): files that an rclone mount of the same bucket holds COMPLETE and UPLOADED in its VFS
+#      cache are taken from there instead of being downloaded again (scripts/rclone-copy/seed.py, as root: the cache is the
+#      mount's). They are staged in `<destination>/.nixbackup-seed`, and each is proven against the bucket with `rclone cryptcheck`
+#      (it encrypts the local file with the nonce of the bucket's object and compares the object's MD5; it reads the object's
+#      header, never its data). Only a proven file is linked to its place in the copy; a file that differs, or whose object carries
+#      no MD5, is deleted from the stage and downloaded in step 1. A file already in the copy is never taken from the cache.
 #   1. `rclone copy` from the bucket into `destination`. The copy only ever ADDS or UPDATES: a file deleted from the bucket stays
 #      here, a file changed in the bucket is replaced here. Nothing in `destination` is ever deleted, so a clean-up of the bucket
 #      never reaches the copy. Interrupted downloads go to temporary names and never appear under a file's real name.
 #   2. `rclone check --one-way --size-only` of the bucket against the copy: every file of the bucket must be here with its size.
 #      Content is proven by the transfer itself: rclone crypt authenticates every 64 KiB block of an object as it decrypts it, so a
-#      file that arrived with its full size is the file that was uploaded. Files that exist only here (deleted from the bucket) are
-#      not an error. Without `crypt` rclone compares whatever hash both sides share during the copy.
-#   3. The counts of both sides (files and bytes of the bucket, files and bytes of the copy) go to the journal and to
-#      `<stateDir>/summary`.
+#      file that arrived with its full size is the file that was uploaded (and a file taken from the cache was proven in step 0).
+#      Files that exist only here (deleted from the bucket) are not an error. Without `crypt` rclone compares whatever hash both
+#      sides share during the copy.
+#   3. The counts of both sides (files and bytes of the bucket, files and bytes of the copy, files taken from the cache) go to the
+#      journal and to `<stateDir>/summary`.
+#
+# LISTING. Steps 1, 2 and 3 each list the bucket once, with --fast-list (one recursive listing, 1000 keys per request, instead of
+# one listing per directory): about 3 x ceil(objects / 1000) list requests per run. Step 0 adds one HEAD and one ranged GET (the
+# 32-byte crypt header) per file taken from the cache.
+#
+# PRIORITY. The verification processes (cryptcheck, check) run at idle CPU and IO priority (nice 19, SCHED_IDLE, IO class idle),
+# like nixbackup's other verifiers; the copies (cache and download) run at the unit's normal priority.
 #
 # FAILS LOUD. The run fails, and writes `<stateDir>/failed` (a bare epoch) instead of `<stateDir>/verified`, when:
 #   - `destination` is not a mount point (requireMountpoint): a dataset that failed to mount is never written through;
 #   - rclone reports any error in the copy or the check (rclone's exit code);
 #   - a name in the bucket cannot be decrypted (crypt `strict_names`: a wrong password or a foreign object is an error, never a
 #     silently skipped file);
-#   - the bucket lists no file while the copy holds files (a wrong bucket, prefix or key that still lists), unless allowEmptySource.
+#   - the bucket lists no file while the copy holds files (a wrong bucket, prefix or key that still lists), unless allowEmptySource;
+#   - the staging directory holds anything the job did not stage, or a copy creates it (the bucket holds the name .nixbackup-seed):
+#     nothing there is deleted.
 # `<stateDir>/verified` is written only after all of it held; `monitorTargets` hands it to nixbackup.monitor (kind "stampfile").
 #
 # CREDENTIALS. The module stores none. `credentials.*` name FILES holding one value each (the S3 key pair; the crypt password and
@@ -163,6 +179,18 @@ let
         description = "systemd OnCalendar of the run (Persistent: a missed run is made up at the next boot).";
       };
 
+      vfsCache = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "/var/cache/rclone/media";
+        description = ''
+          The --cache-dir of an rclone mount (--vfs-cache-mode full or writes) of the SAME crypt remote, mounted at its root; null =
+          download everything. Files the mount holds complete and uploaded are taken from its cache instead of being downloaded,
+          each proven against the bucket by `rclone cryptcheck` first (see the module header). The cache must hold exactly one
+          remote directory below vfsMeta/ (the mount's); otherwise nothing is taken from it. Read as root. Requires `crypt`.
+        '';
+      };
+
       allowEmptySource = lib.mkOption {
         type = lib.types.bool;
         default = false;
@@ -221,6 +249,20 @@ let
       mkdir -p "$dest" && chown ${esc "${j.user}:${j.group}"} "$dest" && chmod 0700 "$dest"
     '';
 
+  stageName = ".nixbackup-seed";
+  seedScript = ../scripts/rclone-copy/seed.py;
+  seed =
+    name: j:
+    pkgs.writeShellScript "${unitOf name}-seed" ''
+      set -u
+      export PATH=${lib.makeBinPath [ pkgs.coreutils ]}
+      ${pkgs.python3}/bin/python3 -I ${seedScript} ${esc j.vfsCache} ${esc j.destination} ${esc "${j.destination}/${stageName}"} \
+        "$STATE_DIRECTORY/seed-list" ${esc j.user} ${esc j.group} || {
+        date +%s > "$STATE_DIRECTORY/failed" && chown ${esc "${j.user}:${j.group}"} "$STATE_DIRECTORY/failed"
+        exit 1
+      }
+    '';
+
   script =
     name: j:
     pkgs.writeShellScript (unitOf name) ''
@@ -231,6 +273,7 @@ let
           pkgs.coreutils
           pkgs.findutils
           pkgs.gawk
+          pkgs.gnugrep
           pkgs.jq
           pkgs.util-linux
         ]
@@ -310,20 +353,57 @@ let
 
       src=${esc (if j.crypt == null then "${base}:${j.remote.bucket}" else "${top}:")}
       rc_() { rclone --config "$conf" --cache-dir "$run/cache" "$@"; }
+      # the verifiers run at idle CPU and IO priority
+      idle() { nice -n 19 chrt --idle 0 ionice -c 3 "$@"; }
+      stage="$dest"/${stageName}
+      seeded=0 seeded_bytes=0
+
+      ${lib.optionalString (j.vfsCache != null) ''
+        # 0. the files staged from the mount's cache (the seed step, as root): each proven against the bucket, then linked into place
+        rejected=0
+        if [ -s "$state/seed-list" ]; then
+          one="$run/one" log="$run/cryptcheck.log" combined="$run/cryptcheck.combined"
+          while IFS= read -r p; do
+            [ -n "$p" ] || continue
+            printf '%s\n' "$p" > "$one"
+            rm -f "$log" "$combined"
+            # proven = cryptcheck passed, reported the file as matching, and had a hash to match (an object without MD5 is "=" too)
+            if idle rclone --config "$conf" --cache-dir "$run/cache" cryptcheck "$stage" "$src" --one-way --files-from-raw "$one" \
+                 --combined "$combined" --log-file "$log" --log-level NOTICE \
+               && grep -qxF "= $p" "$combined" && ! grep -q 'hashes could not be checked' "$log" \
+               && mkdir -p -- "$(dirname -- "$dest/$p")" && ln -- "$stage/$p" "$dest/$p"; then
+              seeded=$((seeded + 1)) seeded_bytes=$((seeded_bytes + $(stat -c %s -- "$stage/$p")))
+            else
+              rejected=$((rejected + 1))
+              echo "$unit: not taken from the cache (not proven against the bucket, or already present): $p"
+            fi
+            rm -f -- "$stage/$p"
+          done < "$state/seed-list"
+          rm -f "$one" "$log" "$combined"
+        fi
+        if [ -d "$stage" ]; then
+          find "$stage" -depth -type d -empty -delete
+          [ ! -e "$stage" ] || fail "$stage still holds files after the proof; nothing there is deleted"
+        fi
+        echo "$unit: taken from the cache: $seeded files ($seeded_bytes bytes), proven against the bucket; not taken: $rejected"
+      ''}
 
       # 1. the copy: adds and updates, never deletes
-      rc_ copy "$src" "$dest" --log-level INFO --stats-one-line --stats 5m \
+      rc_ copy "$src" "$dest" --fast-list --log-level INFO --stats-one-line --stats 5m \
         ${
           lib.optionalString (j.transfers != null) "--transfers ${toString j.transfers}"
         } ${lib.escapeShellArgs j.extraArgs} \
         || fail "rclone copy reported errors (exit $?)"
+      ${lib.optionalString (j.vfsCache != null) ''
+        [ ! -e "$stage" ] || fail "the bucket holds ${stageName}, the name this job reserves for its staging directory; rename it in the bucket"
+      ''}
 
       # 2. the proof: every file of the bucket is here with its size
-      rc_ check "$src" "$dest" --one-way --size-only --log-level NOTICE \
+      idle rclone --config "$conf" --cache-dir "$run/cache" check "$src" "$dest" --fast-list --one-way --size-only --log-level NOTICE \
         || fail "rclone check: the copy lacks files of the bucket or holds them with another size (exit $?)"
 
       # 3. the counts of both sides
-      size=$(rc_ size "$src" --json) || fail "rclone size failed"
+      size=$(rc_ size "$src" --fast-list --json) || fail "rclone size failed"
       src_files=$(jq -r .count <<< "$size") src_bytes=$(jq -r .bytes <<< "$size")
       read -r dst_files dst_bytes < <(find "$dest" -type f -printf '%s\n' | awk '{ n++; s += $1 } END { printf "%d %d\n", n, s }')
       if [ "$src_files" = 0 ] && [ "$dst_files" != 0 ]; then
@@ -334,7 +414,8 @@ let
             ''fail "the bucket lists no file while the copy holds $dst_files: a wrong bucket, prefix or key? (allowEmptySource accepts it)"''
         }
       fi
-      printf 'source_files=%s source_bytes=%s copy_files=%s copy_bytes=%s\n' "$src_files" "$src_bytes" "$dst_files" "$dst_bytes" | tee "$state/summary"
+      printf 'source_files=%s source_bytes=%s copy_files=%s copy_bytes=%s cache_files=%s cache_bytes=%s\n' \
+        "$src_files" "$src_bytes" "$dst_files" "$dst_bytes" "$seeded" "$seeded_bytes" | tee "$state/summary"
       ok=1
       echo "$unit: copy complete and verified"
     '';
@@ -369,6 +450,10 @@ in
           assertion =
             j.crypt == null || (j.credentials.cryptPasswordFile != null && j.credentials.cryptSaltFile != null);
           message = "nixbackup.rcloneCopy.jobs.${name}: crypt needs credentials.cryptPasswordFile and credentials.cryptSaltFile";
+        }
+        {
+          assertion = j.vfsCache == null || j.crypt != null;
+          message = "nixbackup.rcloneCopy.jobs.${name}.vfsCache needs crypt (the files of the cache are proven with rclone cryptcheck)";
         }
         {
           assertion = lib.hasPrefix "/" j.destination && j.destination != "/";
@@ -406,8 +491,9 @@ in
             "crypt-password:${j.credentials.cryptPasswordFile}"
             "crypt-salt:${j.credentials.cryptSaltFile}"
           ];
-          # `+`: as root, before the job: the mount point check and the owner of the top directory
-          ExecStartPre = "+${prepare name j}";
+          # `+`: as root, before the job: the mount point check and the owner of the top directory; then the files of the mount's
+          # cache (root-only) are staged
+          ExecStartPre = [ "+${prepare name j}" ] ++ lib.optional (j.vfsCache != null) "+${seed name j}";
           ExecStart = script name j;
           # sandbox: it reads the network and writes one directory
           ReadWritePaths = [ j.destination ];

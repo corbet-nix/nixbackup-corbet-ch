@@ -197,6 +197,17 @@ job is declared.
 
 A run:
 
+0. Optional, with `vfsCache` (crypt buckets only): files that an rclone mount
+   of the same bucket holds complete and already uploaded in its VFS cache are
+   taken from that cache instead of being downloaded again. As root (the cache
+   belongs to the mount), `scripts/rclone-copy/seed.py` reads the cache's
+   metadata and stages an item only when it is not dirty (no upload pending),
+   every byte range is present, its remote fingerprint matches its size, and the
+   copy does not hold that path yet. Each staged file is then proven against the
+   bucket with `rclone cryptcheck`, which encrypts the local file with the nonce
+   of the bucket's object and compares the object's MD5. It reads only the
+   object's header. Only a proven file is linked into place. A file that
+   differs, or whose object carries no MD5, is dropped and downloaded in step 1.
 1. `rclone copy` from the bucket into `destination`. The copy only adds or
    updates: a file deleted from the bucket stays in the copy, a file changed in
    the bucket is replaced. Nothing in `destination` is ever deleted.
@@ -204,15 +215,24 @@ A run:
    copy with its size. With crypt, rclone authenticates every block of an object
    while it decrypts it, so a file that arrived with its full size is the file
    that was uploaded.
-3. The file and byte counts of both sides go to the journal and to
-   `/var/lib/nixbackup-rclone-copy/<name>/summary`.
+3. The file and byte counts of both sides, and of the files taken from the
+   cache, go to the journal and to `/var/lib/nixbackup-rclone-copy/<name>/summary`.
+
+Steps 1 to 3 each list the bucket once with `--fast-list` (one recursive
+listing at 1000 keys per request): about `3 × ceil(objects / 1000)` list
+requests per run. Step 0 adds one HEAD and one ranged GET per staged file. The
+verification processes (`cryptcheck`, `check`) run at idle CPU and IO priority;
+the copies run at the unit's normal priority.
 
 The run fails, and writes `/var/lib/nixbackup-rclone-copy/<name>/failed` instead
 of `verified` (both a bare epoch), when `destination` is not a mount point
 (`requireMountpoint`), when rclone reports any error, when a name in the bucket
 cannot be decrypted (crypt `strict_names`: a wrong password or a foreign object
 is an error, not a skipped file), or when the bucket lists no file while the
-copy holds files (`allowEmptySource`). `monitorTargets` turns `verified` into a
+copy holds files (`allowEmptySource`). With `vfsCache` it also fails, and
+deletes nothing, when its staging directory `<destination>/.nixbackup-seed`
+holds files it did not stage, or when a copy creates that directory (the bucket
+uses the name). `monitorTargets` turns `verified` into a
 `stampfile` target per job.
 
 Credentials are files holding one value each, handed to the job through
@@ -246,6 +266,7 @@ Each `nixbackup.rcloneCopy.jobs.<name>`:
 | `...user` | string | required (no default) | User the job runs as; it owns the copy. The module creates no user. |
 | `...group` | string | required (no default) | Group the job runs as. |
 | `...schedule` | string | `"daily"` | systemd `OnCalendar=` of the run (`Persistent = true`). |
+| `...vfsCache` | null or string | `null` | `--cache-dir` of an rclone mount (`--vfs-cache-mode full` or `writes`) of the same crypt remote at its root. Complete, uploaded files are taken from it after a `cryptcheck` proof (step 0). The cache must hold exactly one remote directory below `vfsMeta/`. Requires `crypt` (assertion). |
 | `...allowEmptySource` | bool | `false` | Accept a bucket that lists no file while the copy holds files. |
 | `...package` | package | `pkgs.rclone` | rclone. |
 | `...transfers` | null or positive int | `null` | rclone `--transfers`; null keeps rclone's default. |
@@ -519,6 +540,7 @@ modules and execute it against mocks. The complete set:
 | `tree-rule` | `lib.tree.mirror` and `lib.tree.copy` derive the expected paths, `masterPath` refuses a pool, and `violations` returns exactly the expected list for a fixture catalog. |
 | `files-pull-verifies` | A `filesPull` job builds a timer; its script compares remote `sha256sum` output with the copy, pins `StrictHostKeyChecking=yes`, uses `set -euo pipefail`, and a `..` path fails the build. |
 | `rclone-copy-behaviour` | Executes a rendered `rcloneCopy` job script against `rclone serve s3` on loopback, serving a bucket written through rclone crypt: the first run copies and decrypts every file and writes `verified`; a file the bucket deleted stays, a changed file is updated, a new file arrives; a wrong key, a wrong crypt password, an object whose name does not decrypt, and an empty bucket over a non-empty copy each fail the run for that reason, write `failed` and leave `verified` unchanged; an empty bucket into an empty copy passes. The rclone configuration never outlives a run. |
+| `rclone-copy-cache-seed` | Runs the seed step and the job of a `vfsCache` job against `rclone serve s3` and a VFS cache laid out as rclone writes it. A complete, uploaded item is proven and taken without a download. Dirty, partial and corrupted items are downloaded; the corrupted one is staged, fails `cryptcheck` and is dropped. A second run takes nothing. Against a server that sends no MD5, nothing is taken. A staging directory holding foreign files fails the run and loses nothing. The leftovers of an interrupted run are cleared. |
 | `modules-evaluate` | All `nixosModules` plus `modules/snapper-backup.nix` evaluate together on `examples/host/configuration.nix`. |
 | `interval-timers-rearm-after-activation` | The monitor, destinations and autobootstrap timers seed `OnActiveSec`, use `OnUnitActiveSec`, and carry no `OnBootSec` or `Persistent`. |
 | `appbackups-zfs-door-stays-in-its-subtree` | Executes `scripts/app-backups/recv-zfs.py` against a stand-in `zfs`: in-subtree commands run, out-of-subtree and mutating commands are refused, receives are unmounted and stamped. |

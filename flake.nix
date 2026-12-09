@@ -379,6 +379,171 @@
                 echo ok > $out
               '';
 
+          # rcloneCopy with vfsCache, by BEHAVIOUR: a VFS cache laid out as rclone 1.76 writes it (vfs/<remote>/<path> data,
+          # vfsMeta/<remote>/<path> JSON) beside the served crypt bucket. A complete, uploaded item is taken from the cache and NOT
+          # downloaded; a dirty, a partial and a corrupted item are not taken (the corrupted one is staged, fails cryptcheck and is
+          # downloaded); an object without MD5 is never taken; a staging directory holding what the job did not stage fails the run
+          # and loses nothing; the leftovers of an interrupted run are cleared.
+          rclone-copy-cache-seed =
+            let
+              h = lib.nixosSystem {
+                inherit system;
+                modules = [
+                  self.nixosModules.rcloneCopy
+                  bareStubs
+                  {
+                    nixbackup.rcloneCopy.jobs.media = {
+                      remote = {
+                        endpoint = "http://127.0.0.1:18090";
+                        bucket = "media";
+                      };
+                      crypt = { };
+                      credentials = {
+                        accessKeyIdFile = "/run/secrets/media/access-key-id";
+                        secretAccessKeyFile = "/run/secrets/media/secret-access-key";
+                        cryptPasswordFile = "/run/secrets/media/crypt-password";
+                        cryptSaltFile = "/run/secrets/media/crypt-salt";
+                      };
+                      destination = "/nonexistent/copy";
+                      requireMountpoint = false;
+                      vfsCache = "/nonexistent/cache";
+                      # the build user of the check's sandbox: the seed step hands its files to the job's user and group
+                      user = "nixbld";
+                      group = "nixbld";
+                    };
+                  }
+                ];
+              };
+              svc = h.config.systemd.services.nixbackup-rclone-copy-media;
+            in
+            assert lib.assertMsg (
+              lib.length svc.serviceConfig.ExecStartPre == 2
+            ) "rcloneCopy: vfsCache adds the seed step after the prepare step";
+            pkgs.runCommand "nixbackup-check-rclone-copy-cache-seed"
+              {
+                nativeBuildInputs = [
+                  pkgs.rclone
+                  pkgs.coreutils
+                  pkgs.gnused
+                  pkgs.gnugrep
+                  pkgs.diffutils
+                  pkgs.findutils
+                  pkgs.python3
+                ];
+                job = "${svc.serviceConfig.ExecStart}";
+                seed = lib.removePrefix "+" (lib.elemAt svc.serviceConfig.ExecStartPre 1);
+              }
+              ''
+                export HOME=$PWD
+                fail() { echo "FAIL - $*" >&2; exit 1; }
+                export TZ=UTC
+                [ "$(id -un):$(id -gn)" = nixbld:nixbld ] || fail "the check expects the sandbox's build user nixbld:nixbld, not $(id -un):$(id -gn)"
+
+                # the bucket: four recordings and a note, written through rclone crypt and served over S3 on loopback (twice: the
+                # second server sends no MD5 ETags, like an object stored without a checksum)
+                mkdir -p plain/recordings plain/notes served/media cred state run copy
+                for i in 1 2 3 4; do head -c 3000000 /dev/urandom > plain/recordings/take-$i.mp4; done
+                echo "a note" > plain/notes/n.txt
+                export RCLONE_CONFIG=/dev/null RCLONE_CONFIG_SEED_TYPE=crypt RCLONE_CONFIG_SEED_REMOTE=$PWD/served/media
+                RCLONE_CONFIG_SEED_PASSWORD=$(printf 'pw\n' | rclone obscure -); export RCLONE_CONFIG_SEED_PASSWORD
+                RCLONE_CONFIG_SEED_PASSWORD2=$(printf 'salt\n' | rclone obscure -); export RCLONE_CONFIG_SEED_PASSWORD2
+                rclone copy plain seed: -q
+                rclone serve s3 --auth-key exampleaccesskey,examplesecretkey0123456789 --addr 127.0.0.1:18090 --dir-cache-time 0s served > serve.log 2>&1 &
+                s1=$!
+                rclone serve s3 --auth-key exampleaccesskey,examplesecretkey0123456789 --addr 127.0.0.1:18091 --dir-cache-time 0s --etag-hash "" served > serve-2.log 2>&1 &
+                s2=$!
+                for port in 18090 18091; do for _ in $(seq 100); do (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null && break; sleep 0.1; done; done
+                printf 'exampleaccesskey\n' > cred/access-key-id; printf 'examplesecretkey0123456789\n' > cred/secret-access-key; printf 'pw\n' > cred/crypt-password; printf 'salt\n' > cred/crypt-salt
+
+                # the remote objects as rclone sees them through the served bucket (size, modtime): the fingerprints of the cache
+                export RCLONE_CONFIG_VIEWS3_TYPE=s3 RCLONE_CONFIG_VIEWS3_PROVIDER=Other RCLONE_CONFIG_VIEWS3_ENDPOINT=http://127.0.0.1:18090
+                export RCLONE_CONFIG_VIEWS3_ACCESS_KEY_ID=exampleaccesskey RCLONE_CONFIG_VIEWS3_SECRET_ACCESS_KEY=examplesecretkey0123456789
+                export RCLONE_CONFIG_VIEW_TYPE=crypt RCLONE_CONFIG_VIEW_REMOTE=views3:media RCLONE_CONFIG_VIEW_PASSWORD="$RCLONE_CONFIG_SEED_PASSWORD" RCLONE_CONFIG_VIEW_PASSWORD2="$RCLONE_CONFIG_SEED_PASSWORD2"
+                rclone lsjson -R --files-only view: > remote.json
+
+                # cache <path> <dirty> <ranges> [corrupt]: an item of the mount's cache, as rclone 1.76 writes it
+                cache() {
+                  python3 -I - "$PWD" "$@" <<'EOF'
+                import json, os, sys, datetime, shutil
+                root, rel, dirty, ranges = sys.argv[1:5]
+                corrupt = len(sys.argv) > 5
+                obj = {o["Path"]: o for o in json.load(open(os.path.join(root, "remote.json")))}[rel]
+                t = obj["ModTime"]                      # RFC 3339 with up to nine fraction digits, as rclone prints it
+                base, _, frac = t.rstrip("Z").partition(".")
+                frac = frac.rstrip("0")
+                go = base.replace("T", " ") + ("." + frac if frac else "") + " +0000 UTC"   # Go's time.Time.String() in UTC
+                size = obj["Size"]
+                rs = [{"Pos": 0, "Size": size}] if ranges == "full" else [{"Pos": 0, "Size": size // 2}]
+                meta = {"ModTime": t, "ATime": t, "Size": size, "Rs": rs, "Fingerprint": f"{size},{go}", "Dirty": dirty == "dirty"}
+                for top in ("vfs", "vfsMeta"):
+                    os.makedirs(os.path.join(root, "cache", top, "MEDIA", os.path.dirname(rel)), exist_ok=True)
+                with open(os.path.join(root, "cache", "vfsMeta", "MEDIA", rel), "w") as f:
+                    json.dump(meta, f, indent="\t")
+                data = os.path.join(root, "cache", "vfs", "MEDIA", rel)
+                shutil.copyfile(os.path.join(root, "plain", rel), data)
+                if corrupt:
+                    with open(data, "r+b") as f:
+                        f.seek(1000); b = f.read(1); f.seek(1000); f.write(bytes([b[0] ^ 1]))
+                EOF
+                }
+                cache recordings/take-1.mp4 clean full
+                cache recordings/take-2.mp4 dirty full
+                cache recordings/take-3.mp4 clean half
+                cache recordings/take-4.mp4 clean full corrupt
+
+                sed "s|/nonexistent/copy|$PWD/copy|g; s|/nonexistent/cache|$PWD/cache|g" "$job" > job.sh
+                sed "s|/nonexistent/copy|$PWD/copy|g; s|/nonexistent/cache|$PWD/cache|g" "$seed" > seed.sh
+                # the unit as systemd starts it: the seed step (root there), then the job, with nothing of this shell's environment
+                run() {
+                  [ ! -d run ] || rm -r run; mkdir run
+                  env -i HOME="$PWD" STATE_DIRECTORY="$PWD/state" ${pkgs.bash}/bin/bash seed.sh > seed.log 2>&1 || return 1
+                  env -i HOME="$PWD" STATE_DIRECTORY="$PWD/state" RUNTIME_DIRECTORY="$PWD/run" CREDENTIALS_DIRECTORY="$PWD/cred" ${pkgs.bash}/bin/bash "''${1:-job.sh}" > job.log 2>&1
+                }
+                passes() { run "$@" || { cat seed.log job.log >&2; fail "the run failed"; }; [ -s state/verified ] && [ ! -e state/failed ] || fail "no verified stamp after a clean run"; }
+
+                # 1. take-1 comes from the cache (proven, not downloaded); take-2 (dirty), take-3 (partial) and take-4 (corrupted) are downloaded
+                passes
+                diff -r plain copy || fail "the copy differs from the plain tree"
+                grep -q 'staged 2 files' seed.log || { cat seed.log >&2; fail "the seed step did not stage exactly the complete, uploaded items (take-1, take-4)"; }
+                grep -q 'take-1.mp4: Copied' job.log && fail "take-1 was downloaded although the cache held it complete and uploaded"
+                for i in 2 3 4; do grep -q "take-$i.mp4: Copied" job.log || { cat job.log >&2; fail "take-$i was not downloaded"; }; done
+                grep -q 'not taken from the cache.*take-4.mp4' job.log || fail "the corrupted cache item was not rejected by the proof"
+                grep -q 'cache_files=1 ' state/summary || { cat state/summary >&2; fail "the summary does not count one file from the cache"; }
+                [ ! -e copy/.nixbackup-seed ] || fail "the staging directory outlived the run"
+                echo "ok   - a complete, uploaded cache item is taken after its proof and not downloaded; dirty, partial and corrupted items are downloaded"
+
+                # 2. the next run takes nothing: every file is already in the copy
+                passes
+                grep -q 'staged 0 files' seed.log || { cat seed.log >&2; fail "the seed step staged a file the copy already holds"; }
+                echo "ok   - a file already in the copy is never taken from the cache"
+
+                # 3. an object without MD5 is never taken from the cache: no proof is possible
+                sed "s|$PWD/copy|$PWD/copy-nh|g; s|127.0.0.1:18090|127.0.0.1:18091|g" job.sh > job-nh.sh; sed "s|$PWD/copy|$PWD/copy-nh|g" seed.sh > seed-nh.sh; mkdir copy-nh
+                cp seed.sh seed-main.sh; cp seed-nh.sh seed.sh; passes job-nh.sh; cp seed-main.sh seed.sh
+                diff -r plain copy-nh || fail "the copy without MD5 differs from the plain tree"
+                grep -q 'not taken from the cache.*take-1.mp4' job.log || { cat job.log >&2; fail "take-1 was taken although its object has no MD5"; }
+                grep -q 'take-1.mp4: Copied' job.log || fail "take-1 was not downloaded when no proof was possible"
+                echo "ok   - an object without MD5 is downloaded, never taken unproven"
+
+                # 4. a staging directory holding a file the job did not stage (the bucket's own name): the run fails, nothing is deleted
+                mkdir -p copy/.nixbackup-seed/x; echo mine > copy/.nixbackup-seed/x/keep.txt; cp state/verified before
+                if run; then fail "the run passed with a foreign staging directory"; fi
+                grep -q 'not ours\|no run of this job staged' seed.log || { cat seed.log >&2; fail "the refusal does not name the reason"; }
+                [ "$(cat copy/.nixbackup-seed/x/keep.txt)" = mine ] || fail "a file in the staging directory was deleted"
+                [ -s state/failed ] && cmp -s before state/verified || fail "the refused run did not write failed or moved verified"
+                rm -r copy/.nixbackup-seed; rm -f state/failed
+                echo "ok   - a staging directory the job did not fill fails the run and loses nothing"
+
+                # 5. the leftovers of an interrupted run (paths of the last list) are cleared, and the run passes
+                mkdir -p copy/.nixbackup-seed/recordings; echo half > copy/.nixbackup-seed/recordings/take-1.mp4; echo recordings/take-1.mp4 > state/seed-list
+                passes
+                [ ! -e copy/.nixbackup-seed ] || fail "the leftovers of an interrupted run were not cleared"
+                diff -r plain copy || fail "the copy differs after clearing the leftovers"
+                echo "ok   - the leftovers of an interrupted run are cleared"
+                kill $s1 $s2 2>/dev/null || true
+                echo ok > $out
+              '';
+
           modules-evaluate = pkgs.writeText "nixbackup-host-drvpath" (
             builtins.unsafeDiscardStringContext host.config.system.build.toplevel.drvPath
           );
