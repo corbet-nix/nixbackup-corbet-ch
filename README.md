@@ -485,14 +485,6 @@ input is `nixpkgs`. No sibling `nix*` repository's `flake.nix` lists this
 repository as an input. The modules are self-contained and are consumed by
 including them as a flake input in the consuming configuration.
 
-## Design direction
-
-Design decisions for the system this repository is part of.
-
-- ZFS backup streams are stored by mechanism, then machine, then path.
-- Applications are backed up in their native form: S3 objects or files.
-- Mail export runs daily as a delta with a monthly full copy; deletions are mirrored.
-
 ## Licence
 
 Outbound licence is `MIT OR Apache-2.0`. See `LICENSE-MIT` and `LICENSE-APACHE`; every source file carries `SPDX-License-Identifier: MIT OR Apache-2.0`.
