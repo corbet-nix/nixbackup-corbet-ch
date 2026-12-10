@@ -1650,11 +1650,13 @@
           mail-export-first-run =
             let
               scriptPath = builtins.head (lib.splitString " " host.config.systemd.services.nixbackup-mail-export-daily.serviceConfig.ExecStart);
+              proofDaily = host.config.nixbackup.backups.mail-export-daily.proof;
+              proofFull = host.config.nixbackup.backups.mail-export-full.proof;
             in
             pkgs.runCommand "nixbackup-check-mail-export-first-run"
               {
                 nativeBuildInputs = [ pkgs.isync pkgs.vdirsyncer pkgs.gawk pkgs.coreutils ];
-                inherit scriptPath;
+                inherit scriptPath proofDaily proofFull;
               }
               ''
                 export HOME=$PWD
@@ -1722,6 +1724,17 @@
                 [ -z "$(grep -rl 'UID:b1' remote)" ] || { echo "FAIL - a local addition reached the server" >&2; exit 1; }
                 [ -s local/default/a1.ics ] || { echo "FAIL - the deleted local copy did not come back from the server" >&2; cat vdirsyncer3.log >&2; exit 1; }
                 echo "ok   - the server is never written: local deletions and additions stay local"
+                # 4. the arrival proofs find each account under its `directory` (bob -> robert) and ask for a Maildir only where `mail` is on
+                r=$PWD/proofroot; now=$(date +%s); month=$(date -d "@$now" +%Y-%m)
+                mkdir -p $r/state $r/current/alice/Maildir $r/current/team/Maildir $r/full/$month/alice $r/full/$month/team $r/full/$month/robert
+                echo "$now" > $r/state/stamp-daily; echo "$now" > $r/state/stamp-full
+                for p in daily:$proofDaily full:$proofFull; do
+                  sed "s|/mnt/files-backup/mail|$r|" "''${p#*:}" > proof-''${p%%:*}; chmod +x proof-''${p%%:*}
+                  ./proof-''${p%%:*} "$now" || { echo "FAIL - the ''${p%%:*} proof refuses a complete export" >&2; exit 1; }
+                done
+                rm -r $r/full/$month/robert
+                ! ./proof-full "$now" 2>/dev/null || { echo "FAIL - the full proof accepts a missing account" >&2; exit 1; }
+                echo "ok   - the arrival proofs check each account's own directory, a Maildir only where mail is mirrored"
                 echo ok > $out
               '';
 
