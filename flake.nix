@@ -1011,8 +1011,8 @@
           # registration and a failure after it; the limit is the period plus the MEASURED run time (the runtime file) and only falls
           # back to the declared value without one.
           # A proof unit EXECUTED (systemctl mocked, the state and textfile directories moved into the build): a passing proof writes
-          # failed 0, the time of the pass and the limit (period + declared run until measured); a failing one writes failed 1, keeps
-          # the time of the last pass and fails the unit.
+          # the time of the pass and the limit (period + declared run until measured), no failure; a failing one writes the time of
+          # the failure, keeps the time of the last pass and fails the unit.
           backup-proof-readings =
             let
               mini = lib.nixosSystem {
@@ -1037,15 +1037,15 @@
               f=/tmp/nbr-textfile/nixbackup-proof-j.prom
               touch /tmp/nbr-ok
               bash run.sh > out.txt 2>&1 || { echo "FAIL — a passing proof failed"; cat out.txt; exit 1; }
-              grep -q '^corbet_backup_proof_failed{backup="j",unit="j"} 0$' $f || { echo "FAIL — no failed 0"; cat $f; exit 1; }
+              if grep -q '^corbet_backup_proof_last_failure' $f; then echo "FAIL — a failure without one"; cat $f; exit 1; fi
               grep -q '^corbet_backup_proof_deadline_seconds{backup="j",unit="j"} 864[0-9][0-9]$' $f || { echo "FAIL — the limit is not period + measured run"; cat $f; exit 1; }
               last=$(sed -n 's/^corbet_backup_proof_last_success_timestamp_seconds{backup="j",unit="j"} //p' $f)
               [ -n "$last" ] || { echo "FAIL — no last success"; cat $f; exit 1; }
               rm /tmp/nbr-ok
               if bash run.sh > out.txt 2>&1; then echo "FAIL — a failing proof passed"; exit 1; fi
-              grep -q '^corbet_backup_proof_failed{backup="j",unit="j"} 1$' $f || { echo "FAIL — no failed 1"; cat $f; exit 1; }
+              grep -q '^corbet_backup_proof_last_failure_timestamp_seconds{backup="j",unit="j"} [0-9]*$' $f || { echo "FAIL — no last failure"; cat $f; exit 1; }
               grep -q "^corbet_backup_proof_last_success_timestamp_seconds{backup=\"j\",unit=\"j\"} $last$" $f || { echo "FAIL — the last pass was not kept"; cat $f; exit 1; }
-              echo "a pass writes failed 0, its time and the limit; a failure writes failed 1 and keeps the last pass" > $out
+              echo "a pass writes its time and the limit; a failure writes its time and keeps the last pass" > $out
             '';
 
           monitor-proof-row-pending-and-measured-limit =

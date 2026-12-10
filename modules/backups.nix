@@ -77,20 +77,25 @@ let
 
   # The readings of a proof (node_exporter textfile series, when `nixbackup.textfileDir` is set): the observability box compares them
   # (corbet_backup_proof_*, one family; the alert rules are derived from the registry by the host's flake). Written by every proof that
-  # ran: failed 1/0, the time of the last pass (kept across a failure), and the limit (the period plus the measured run).
-  readings = name: e: lib.optionalString (cfg'.textfileDir != null) ''
-    readings() { # readings <failed 0|1>
-      local f=${cfg'.textfileDir}/nixbackup-proof-${name}.prom last rt
+  # ran: the time of the last pass and of the last failure (each kept until the next of its kind; a failure counts while it is newer
+  # than the last pass, also across hosts when a job moves between them) and the limit (the period plus the measured run).
+  readings = name: e: ''
+    readings() { # readings <pass|fail>
+      local f=${cfg'.textfileDir}/nixbackup-proof-${name}.prom l=${stateDir}/.${name}.lastfail last fail rt
+      [ "$1" = fail ] && date +%s >"$l"
       last=$(cat ${stateDir}/${name} 2>/dev/null | tr -dc 0-9)
+      fail=$(cat "$l" 2>/dev/null | tr -dc 0-9)
       rt=$(cat ${stateDir}/.${name}.runtime 2>/dev/null | tr -dc 0-9)
       {
-        echo "# TYPE corbet_backup_proof_failed gauge"
-        echo "corbet_backup_proof_failed{backup=\"${name}\",unit=\"${e.unit}\"} $1"
         echo "# TYPE corbet_backup_proof_deadline_seconds gauge"
         echo "corbet_backup_proof_deadline_seconds{backup=\"${name}\",unit=\"${e.unit}\"} $(( ${toString (periodHours name e)} * 3600 + ''${rt:-${toString (e.runMinutes * 60)}} ))"
         if [ -n "$last" ]; then
           echo "# TYPE corbet_backup_proof_last_success_timestamp_seconds gauge"
           echo "corbet_backup_proof_last_success_timestamp_seconds{backup=\"${name}\",unit=\"${e.unit}\"} $last"
+        fi
+        if [ -n "$fail" ]; then
+          echo "# TYPE corbet_backup_proof_last_failure_timestamp_seconds gauge"
+          echo "corbet_backup_proof_last_failure_timestamp_seconds{backup=\"${name}\",unit=\"${e.unit}\"} $fail"
         fi
       } >"$f.tmp" && mv -f "$f.tmp" "$f"
     }
@@ -104,14 +109,14 @@ let
     if [ "$(show ConditionResult)" = no ]; then echo "backup-proof ${name}: $u was skipped by its condition: nothing to prove"; exit 0; fi
     started=$(show InactiveExitTimestampMonotonic); main=$(show ExecMainStartTimestampMonotonic)
     if [ "''${main:-0}" -lt "''${started:-0}" ]; then echo "backup-proof ${name}: $u did not run its main process (ExecCondition): nothing to prove"; exit 0; fi
-    start=$(date -d "$(show InactiveExitTimestamp)" +%s) || { echo "backup-proof ${name}: no start time of $u" >&2; readings 1; exit 1; }
-    ${e.proof} "$start" || { echo "backup-proof ${name}: FAILED: the destination does not hold the run of $u started at $(date -u -d "@$start" +%FT%TZ)" >&2; readings 1; exit 1; }
+    start=$(date -d "$(show InactiveExitTimestamp)" +%s) || { echo "backup-proof ${name}: no start time of $u" >&2; readings fail; exit 1; }
+    ${e.proof} "$start" || { echo "backup-proof ${name}: FAILED: the destination does not hold the run of $u started at $(date -u -d "@$start" +%FT%TZ)" >&2; readings fail; exit 1; }
     now=$(date +%s)
     # the measured run (start to proof), the last 14 kept; the longest is the run-time part of the limit
     { tail -n 13 ${stateDir}/.${name}.runs 2>/dev/null; echo $(( now - start )); } >${stateDir}/.${name}.runs.tmp && mv -f ${stateDir}/.${name}.runs.tmp ${stateDir}/.${name}.runs
     sort -n ${stateDir}/.${name}.runs | tail -n 1 >${stateDir}/.${name}.runtime.tmp && mv -f ${stateDir}/.${name}.runtime.tmp ${stateDir}/.${name}.runtime
     echo "$now" >${stateDir}/.${name}.tmp && mv -f ${stateDir}/.${name}.tmp ${stateDir}/${name}
-    readings 0
+    readings pass
     echo "backup-proof ${name}: the run of $u started at $(date -u -d "@$start" +%FT%TZ) arrived"
   '';
 in
@@ -124,8 +129,9 @@ in
     default = null;
     example = "/var/lib/node-exporter-textfile";
     description = ''
-      node_exporter's textfile directory: every proof of nixbackup.backups writes its readings there (corbet_backup_proof_failed,
-      corbet_backup_proof_last_success_timestamp_seconds, corbet_backup_proof_deadline_seconds; labels backup and unit), for the host's
+      node_exporter's textfile directory: every proof of nixbackup.backups writes its readings there
+      (corbet_backup_proof_last_success_timestamp_seconds, corbet_backup_proof_last_failure_timestamp_seconds,
+      corbet_backup_proof_deadline_seconds; labels backup and unit), for the host's
       collector. Null: no readings.
     '';
   };

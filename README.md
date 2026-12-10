@@ -344,8 +344,9 @@ that arrived before the run has a `verified` verdict; new option `arrivalSchedul
 the senders' schedule that bounds it) and `btrbkPull` (a completed receive of this
 run). `btrbkPush` has no proof yet. With `nixbackup.textfileDir` set (node_exporter's textfile directory), every
 proof writes its readings there for the host's collector:
-`corbet_backup_proof_failed`, `corbet_backup_proof_last_success_timestamp_seconds`
-and `corbet_backup_proof_deadline_seconds` (the derived limit), labelled `backup`
+`corbet_backup_proof_last_success_timestamp_seconds`,
+`corbet_backup_proof_last_failure_timestamp_seconds` and
+`corbet_backup_proof_deadline_seconds` (the derived limit), labelled `backup`
 and `unit`; the watcher is whatever reads them (alert rules on the receiving
 side), not the local monitor. The nixbackup modules register their own jobs; the flake check
 `backup-proofs` proves that every unit they create is registered, and that a
