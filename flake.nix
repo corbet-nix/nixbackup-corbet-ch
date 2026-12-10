@@ -695,7 +695,21 @@
             assert lib.assertMsg (lib.elem "+ /pages/" filters && lib.last filters == "- *") "an include brings its directory and closes with - *";
             assert lib.assertMsg (lib.any (o: o.kind == "CronJob" && o.metadata.name == "fra-pull-photos") g.receiver.objects) "a live bucket gets its pull";
             assert lib.assertMsg (g.host.streams == [ "notes-db" ]) "a live stream reaches the receiver's view";
-            assert lib.assertMsg (builtins.length g.secretsSync == 4) "push key, gateway readers, the gateway bucket's and the store bucket's receiver readers are synced";
+            assert lib.assertMsg (builtins.length g.secretsSync == 5) "push key, gateway readers, the receiver readers of photos, of the shared reader papers and of the store bucket are synced";
+            # two buckets that share a reader: one key pair at the gateway and at the receiver, the reader's bucket list in the hook's ConfigMap,
+            # both pulls read with the one secret; a reader of its own bucket only gets no list (its policy is the one of before)
+            assert lib.assertMsg (
+              let
+                cm = lib.findFirst (o: o.kind == "ConfigMap" && o.metadata.name == "gw-readers") null g.source.readers.a;
+                gws = lib.findFirst (x: x.name == "gw-readers") null g.secretsSync;
+                secretOf = n: let c = lib.findFirst (o: o.kind == "CronJob" && o.metadata.name == n) null g.receiver.objects; in
+                  (lib.findFirst (e: e.name == "RCLONE_CONFIG_SRC_ACCESS_KEY_ID") null (builtins.head c.spec.jobTemplate.spec.template.spec.containers).env).valueFrom.secretKeyRef.name;
+              in
+              cm.data."papers.buckets" == "papers\npapers-history\n" && !(cm.data ? "photos.buckets")
+              && gws.keys ? papers_KEY && !(gws.keys ? papers-history_KEY)
+              && secretOf "fra-pull-papers" == secretOf "fra-pull-papers-history"
+              && builtins.length (lib.filter (x: x.keys == { access_key = "papers_access_key"; secret_key = "papers_secret_key"; }) g.secretsSync) == 1
+            ) "buckets that share a reader share its one key pair";
             # a store bucket: pulled straight from the store (its endpoint, the public CA), with the bucket's own key, into the store's root;
             # no gateway reader is made for it
             assert lib.assertMsg (
@@ -719,7 +733,8 @@
               refused { x = { state = "live"; buckets = [{ slot = "a"; store = "rented"; bucket = "x"; key = { file = "f"; id = "i"; secret = "s"; }; }]; }; }
               && refused { x = { state = "live"; buckets = [{ store = "rented"; bucket = "x"; }]; }; }
               && refused { x = { state = "live"; buckets = [{ store = "nowhere"; bucket = "x"; key = { file = "f"; id = "i"; secret = "s"; }; }]; }; }
-            ) "a bucket with both slot and store, a store bucket without its key, or an unknown store is refused";
+              && refused { x = { state = "live"; buckets = [{ store = "rented"; bucket = "x"; reader = "y"; key = { file = "f"; id = "i"; secret = "s"; }; }]; }; }
+            ) "a bucket with both slot and store, a store bucket without its key or with a shared reader, or an unknown store is refused";
             assert lib.assertMsg (!(g.source.files ? declared-app)) "a declared app generates nothing";
             pkgs.writeText "nixbackup-check-appbackups-lib" "all assertions held\n";
 

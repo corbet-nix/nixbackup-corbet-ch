@@ -13,6 +13,14 @@
       state = "live";
       buckets = [{ slot = "a"; bucket = "photos"; exclude = [ "/thumbs/**" ]; must = [ "originals/" ]; }];
     };
+    # two gateway buckets of one app read by ONE read-only user (backup-papers, one key pair) instead of one user per bucket
+    papers = {
+      state = "live";
+      buckets = [
+        { slot = "a"; bucket = "papers"; }
+        { slot = "a"; bucket = "papers-history"; reader = "papers"; compare = "size"; }
+      ];
+    };
     # a bucket in a plain rented S3 store (no gateway of ours): read with the bucket's own key, its copy under the store's root
     mailstore = {
       state = "live";

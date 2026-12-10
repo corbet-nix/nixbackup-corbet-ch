@@ -20,12 +20,14 @@
 #   state     "declared" (nothing is generated) | "keyed" (only the credentials' objects exist) | "live" (everything)
 #   uid, gid  the app's own numeric owner (volumes only: the push Job runs as the app)
 #   db, restore, note   text for the generated documentation and annotations
-#   buckets   [ { slot | store; bucket; key ? { file; id; secret; }; include ? [ ]; exclude ? [ ]; must ? [ ]; compare ? "modtime" | "size";
+#   buckets   [ { slot | store; bucket; key ? { file; id; secret; }; reader ? <name>; include ? [ ]; exclude ? [ ]; must ? [ ]; compare ? "modtime" | "size";
 #               seed ? { <prefix> = <local dir>; }; } ]
 #             must = object prefixes that must list something ("" = the bucket root); compare = "size" for buckets whose objects never
 #             change in place (content-addressed); seed = local trees that already hold the same objects (copied once, locally, before the
 #             first pull, so the first pull fetches only what they lack)
 #             slot  = the bucket is served by the slot's S3 gateway (site.source.gateway): a read-only gateway user per bucket is made there;
+#                     reader = the name of that user's key when several buckets of one app share ONE reader (default: the bucket's own name):
+#                     the user backup-<reader> reads every bucket that names it, with one key pair (<reader>_access_key / <reader>_secret_key)
 #             store = the bucket lives in a plain S3 store with no gateway of ours in front (site.stores.<store>: a rented object store), read
 #                     directly with the bucket's own key: `key` names the source file and its two fields for the secrets sync (only names,
 #                     never a value). Its copy lands under the store's own root (rule B: the store is the machine level of the tree).
@@ -47,7 +49,11 @@ let
       state = a.state or "declared";
       buckets = map
         (b:
-          let b' = { slot = null; store = null; key = null; include = [ ]; exclude = [ ]; must = [ ]; compare = "modtime"; seed = { }; } // b; in
+          let
+            b0 = { slot = null; store = null; key = null; reader = null; include = [ ]; exclude = [ ]; must = [ ]; compare = "modtime"; seed = { }; } // b;
+            b' = b0 // { reader = if b0.reader == null then b0.bucket else b0.reader; };
+          in
+          assert lib.assertMsg (b0.store == null || b0.reader == null) "appBackups.${name}.${b0.bucket}: reader is for gateway buckets; a store bucket is read with its own key";
           assert lib.assertMsg ((b'.slot == null) != (b'.store == null)) "appBackups.${name}.${b'.bucket}: a bucket names exactly one of slot (a gateway) or store";
           assert lib.assertMsg (b'.store == null || (site.stores or { }) ? ${b'.store}) "appBackups.${name}.${b'.bucket}: store ${toString b'.store} is not in site.stores";
           assert lib.assertMsg (b'.store == null || b'.key != null) "appBackups.${name}.${b'.bucket}: a store bucket needs its key = { file; id; secret; }";
@@ -190,7 +196,13 @@ let
 
   # ---- buckets: the read-only users at the source gateway, the pull at the receiver ---------------------------------------------------
   readersSecret = "gw-readers";
-  readerKeys = b: { "${b.bucket}_KEY" = "${b.bucket}_access_key"; "${b.bucket}_SECRET" = "${b.bucket}_secret_key"; };
+  readerKeys = b: { "${b.reader}_KEY" = "${b.reader}_access_key"; "${b.reader}_SECRET" = "${b.reader}_secret_key"; };
+  # the buckets of a reader that reads more than its own name (file <reader>.buckets of the hook's ConfigMap, one bucket per line; a reader whose only
+  # bucket is its name has no file, readers.sh reads that bucket); a reader is a user of one slot's gateway
+  readerBuckets = bs:
+    let shared = filter (b: b.reader != b.bucket) bs; in
+    listToAttrs (map (rd: { name = "${rd}.buckets"; value = concatStringsSep "" (map (b: "${b.bucket}\n") (filter (b: b.reader == rd) bs)); })
+      (unique (map (b: b.reader) shared)));
   readersObjects = slot: bs:
     let
       g = site.source.gateway slot;
@@ -216,7 +228,7 @@ let
         apiVersion = "v1";
         kind = "ConfigMap";
         metadata = { name = n; namespace = g.namespace; labels = labels n; };
-        data = { "readers.sh" = script "readers.sh"; };
+        data = { "readers.sh" = script "readers.sh"; } // readerBuckets bs;
       }
       {
         apiVersion = "batch/v1";
@@ -275,18 +287,18 @@ let
     if b.store == null then { endpoint = (site.source.gateway b.slot).endpoint; region = "us-east-1"; pathStyle = true; ca = "gateway"; where = "slot ${b.slot}"; }
     else { inherit (storeOf b) endpoint region; pathStyle = (storeOf b).pathStyle or true; ca = "system"; where = "store ${b.store}"; };
   readerKeysOf = b:
-    if b.store == null then { source = site.secrets.readers; keys = { access_key = "${b.bucket}_access_key"; secret_key = "${b.bucket}_secret_key"; }; }
+    if b.store == null then { source = site.secrets.readers; keys = { access_key = "${b.reader}_access_key"; secret_key = "${b.reader}_secret_key"; }; }
     else { source = b.key.file; keys = { access_key = b.key.id; secret_key = b.key.secret; }; };
 
   r = site.receiver;
   pullName = b: if b.store == null then "fra-pull-${b.bucket}" else "${b.store}-pull-${b.bucket}";
-  readerSecretOf = b: if b.store == null then "${r.secretPrefix}${b.bucket}-reader" else "${b.store}-${b.bucket}-reader";
+  readerSecretOf = b: if b.store == null then "${r.secretPrefix}${b.reader}-reader" else "${b.store}-${b.bucket}-reader";
   s3Dataset = b: "${if b.store == null then r.s3.root else (storeOf b).root}/${b.bucket}";
   s3Mount = b: "${if b.store == null then r.s3.mount else (storeOf b).mount}/${b.bucket}";
   pullFilters = b: concatStringsSep "\n" (map (p: "- ${p}") b.exclude ++ map (p: "+ ${p}") b.include ++ optional (b.include != [ ]) "- **") + "\n";
   receiverObjects =
     let
-      es = map (b: externalSecret { namespace = r.namespace; name = readerSecretOf b; data = (readerKeysOf b).keys; }) keyedBuckets;
+      es = unique (map (b: externalSecret { namespace = r.namespace; name = readerSecretOf b; data = (readerKeysOf b).keys; }) keyedBuckets);
       cm = {
         apiVersion = "v1";
         kind = "ConfigMap";
@@ -375,8 +387,8 @@ let
       (filter (a: a.volumes != [ ]) keyed)
     ++ map (slot: { cluster = site.source.cluster; namespace = (site.source.gateway slot).namespace; name = readersSecret; source = site.secrets.readers; keys = lib.foldl' (acc: b: acc // readerKeys b) { } (filter (b: b.slot == slot) keyedGatewayBuckets); })
       (slotsWith keyedGatewayBuckets)
-    ++ map (b: { cluster = r.cluster; namespace = r.namespace; name = readerSecretOf b; inherit (readerKeysOf b) source keys; })
-      keyedBuckets;
+    ++ unique (map (b: { cluster = r.cluster; namespace = r.namespace; name = readerSecretOf b; inherit (readerKeysOf b) source keys; })
+      keyedBuckets);
 
   liveFilesApps = filter (a: a.volumes != [ ]) live;
   verifyItems =
