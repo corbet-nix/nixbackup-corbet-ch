@@ -685,7 +685,9 @@ in
               ${lib.optionalString (t.kind == "stampfile") ''
                 limit_s=$(( ${toString t.maxAgeHours} * 3600 ))
                 ${lib.optionalString (t.runtimeFile != null) ''
-                  rt=$(tr -dc '0-9' < ${lib.escapeShellArg t.runtimeFile} 2>/dev/null || true)
+                  # 2>/dev/null BEFORE the input redirection: redirections apply left to right, so a missing file (no run measured
+                  # yet) would otherwise print its error to the unit's log before the silencing takes effect.
+                  rt=$(tr -dc '0-9' 2>/dev/null < ${lib.escapeShellArg t.runtimeFile} || true)
                   limit_s=$(( limit_s + ''${rt:-${toString t.runtimeDefaultSeconds}} ))
                 ''}
                 pending=""
@@ -814,7 +816,7 @@ in
               ''}
 
               if [ -z "$fail" ] && [ -z "$oldest" ] && [ -n "''${pending:-}" ]; then
-                push ${lib.escapeShellArg name} true "pending: no stamp yet ($pending), within the first limit since the registration"
+                push ${lib.escapeShellArg name} true "pending: no stamp yet (''${pending# }), within the first limit since the registration"
               elif [ -n "$fail" ]; then
                 push ${lib.escapeShellArg name} false "unavailable:$fail"
               elif [ -z "$oldest" ]; then

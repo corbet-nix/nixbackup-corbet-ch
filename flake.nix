@@ -1104,6 +1104,9 @@
                 rm -f /tmp/nbp-stamp /tmp/nbp-runtime
                 touch -d "-2 hours" /tmp/nbp-registered
                 row | grep -q 'proof-j.*success=true.*pending' || { echo "FAIL — a fresh registration without a stamp is not pending"; cat push.log; exit 1; }
+                # no run measured yet: the missing runtime file means the declared default, silently (no shell error in the log)
+                if grep -q . err.txt; then echo "FAIL — the row printed an error with no runtime file yet"; cat err.txt; exit 1; fi
+                grep -qF 'no stamp yet (nbp-stamp),' out.txt || { echo "FAIL — the pending row does not name the stamp cleanly"; cat out.txt; exit 1; }
                 touch -d "-25 hours" /tmp/nbp-registered
                 row | grep -q 'proof-j.*success=false' || { echo "FAIL — a registration older than one limit without a stamp is not red"; cat push.log; exit 1; }
                 date -d "-24 hours -2 minutes" +%s > /tmp/nbp-stamp
