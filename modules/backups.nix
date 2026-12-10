@@ -106,7 +106,8 @@ let
   # The proof unit in three steps, so that the proof itself may run as the JOB's identity (proofService: its User or DynamicUser, its
   # LoadCredential) while the bookkeeping stays root's ("+" commands):
   #   ExecCondition  + which run is to be proven: the job's last start, written to /run/nixbackup-proof-<id>.start; a run that was skipped
-  #                    by a condition, or did not reach its main process (ExecCondition), proves nothing: the proof unit is skipped too
+  #                    by a condition, or did not reach its main process (ExecCondition: its main process did not exit after the run began),
+  #                    proves nothing: the proof unit is skipped too
   #   ExecStart        `<proof> <start>` with the unit's identity
   #   ExecStopPost   + a pass: the stamp, the measured run, the readings; a failure: the readings of a failure
   startFile = name: "/run/nixbackup-proof-${name}.start";
@@ -117,8 +118,12 @@ let
     rm -f ${startFile name}
     ${lib.optionalString (e.every != null) ''date +%s > ${startFile name}; exit 0  # continuous: every round is proven as of now''}
     if [ "$(show ConditionResult)" = no ]; then echo "backup-proof ${name}: $u was skipped by its condition: nothing to prove"; exit 1; fi
-    started=$(show InactiveExitTimestampMonotonic); main=$(show ExecMainStartTimestampMonotonic)
-    if [ "''${main:-0}" -lt "''${started:-0}" ]; then echo "backup-proof ${name}: $u did not run its main process (ExecCondition): nothing to prove"; exit 1; fi
+    # this run's main process EXITED after this run began; a run that ExecCondition stopped leaves the previous run's ExecMain* values, which
+    # all lie before it. Not the main process's START: systemd stamps it at the fork, BEFORE it records the unit's InactiveExit, so for a
+    # unit whose first command is its main one the start reads a fraction of a millisecond earlier than the run (2026-12-10: every such
+    # proof was skipped as "nothing to prove")
+    started=$(show InactiveExitTimestampMonotonic); ended=$(show ExecMainExitTimestampMonotonic)
+    if [ "''${ended:-0}" -lt "''${started:-0}" ]; then echo "backup-proof ${name}: $u did not run its main process (ExecCondition): nothing to prove"; exit 1; fi
     start=$(date -d "$(show InactiveExitTimestamp)" +%s) || { echo "backup-proof ${name}: no start time of $u" >&2; exit 1; }
     echo "$start" > ${startFile name}
   '';

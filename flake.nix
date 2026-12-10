@@ -1017,7 +1017,9 @@
           # back to the declared value without one.
           # A proof unit EXECUTED (systemctl mocked, the state and textfile directories moved into the build): a passing proof writes
           # the time of the pass and the limit (period + declared run until measured), no failure; a failing one writes the time of
-          # the failure, keeps the time of the last pass and fails the unit.
+          # the failure, keeps the time of the last pass and fails the unit. The job's timestamps are srv's real ones of a oneshot whose
+          # first command is its main one (its start stamped before the run's InactiveExit): it must be proven, and a run whose main
+          # process exited before the run began (ExecCondition stopped it) must be skipped.
           backup-proof-readings =
             let
               mini = lib.nixosSystem {
@@ -1038,7 +1040,9 @@
                 cond = lib.removePrefix "+" sc.ExecCondition; run = sc.ExecStart; post = lib.removePrefix "+" sc.ExecStopPost;
               }) ''
               mkdir -p bin /tmp/nbr-textfile /tmp/nbr-state
-              printf '#!/bin/sh\ncase "$3" in ConditionResult) echo yes ;; InactiveExitTimestampMonotonic) echo 1 ;; ExecMainStartTimestampMonotonic) echo 2 ;; InactiveExitTimestamp) date -d "-1 minute" ;; esac\n' > bin/systemctl
+              # the job's properties as systemd reports them after a oneshot whose first command is its main one (srv, 2026-12-10): the main
+              # process's start is stamped at the fork, 869 us BEFORE the run's InactiveExit; it exits 10 s later. MAIN_EXIT overrides the exit
+              printf '#!/bin/sh\ncase "$3" in ConditionResult) echo yes ;; InactiveExitTimestampMonotonic) echo 112188313518 ;; ExecMainStartTimestampMonotonic) echo 112188312649 ;; ExecMainExitTimestampMonotonic) echo "''${MAIN_EXIT:-112198480000}" ;; InactiveExitTimestamp) date -d "-1 minute" ;; esac\n' > bin/systemctl
               chmod +x bin/systemctl
               for x in cond run post; do sed -e 's|/var/lib/nixbackup/proofs|/tmp/nbr-state|g' -e 's|/run/nixbackup-proof-|/tmp/nbr-state/start-|g' "''${!x}" > $x.sh; done
               unit() { bash cond.sh || return 0; if bash run.sh; then SERVICE_RESULT=success bash post.sh; return 0; else SERVICE_RESULT=exit-code bash post.sh; return 1; fi; }
@@ -1054,7 +1058,11 @@
               if unit > out.txt 2>&1; then echo "FAIL — a failing proof passed"; exit 1; fi
               grep -q '^corbet_backup_proof_last_failure_timestamp_seconds{backup="j",unit="j"} [0-9]*$' $f || { echo "FAIL — no last failure"; cat $f; exit 1; }
               grep -q "^corbet_backup_proof_last_success_timestamp_seconds{backup=\"j\",unit=\"j\"} $last$" $f || { echo "FAIL — the last pass was not kept"; cat $f; exit 1; }
-              echo "a pass writes its time and the limit; a failure writes its time and keeps the last pass" > $out
+              # a run that ExecCondition stopped: the main process values are the previous run's, its exit lies before this run began
+              touch /tmp/nbr-ok
+              if MAIN_EXIT=112100000000 bash cond.sh > out.txt 2>&1; then echo "FAIL — a run without its main process was proven"; exit 1; fi
+              grep -q 'did not run its main process' out.txt || { echo "FAIL — the skip does not say why"; cat out.txt; exit 1; }
+              echo "a pass writes its time and the limit; a failure writes its time and keeps the last pass; a main process stamped before the run's start is this run's; a run without one is skipped" > $out
             '';
 
           monitor-proof-row-pending-and-measured-limit =
