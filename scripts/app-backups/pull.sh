@@ -12,7 +12,7 @@
 #      the source's modification times are the gateway's own (--use-server-modtime: no HEAD per object). History is the dataset's
 #      snapshots, not dated folders. The gateway lists its own metadata; nothing here lists the object store behind it;
 #   4. the source is listed (path TAB size) BEFORE the sync (.app-backup/source.before.tsv) and AFTER it (.app-backup/source.tsv), then the
-#      arrival stamp. A live bucket changes during a long sync (mail: 5 objects in 40 minutes, 2026-12-09); the verification demands every
+#      arrival stamp. A live bucket changes during a long sync (5 objects in 40 minutes in one case); the verification demands every
 #      object of both listings (same path and size) and tolerates only what changed between them (see verify.sh).
 set -eu
 : "${BUCKET:?}" "${DATASET:?}" "${COMPARE:=modtime}"

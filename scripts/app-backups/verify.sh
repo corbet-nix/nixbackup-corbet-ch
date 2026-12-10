@@ -50,7 +50,7 @@ verify_files() { # id dir into...
   for into in "$@"; do
     [ -f "$dir/meta/$into.stats" ] || { why+="$into: no statistics; "; continue; }
     # the receiver stores with --fake-super: a symlink, device or special file arrives as a regular file (its kind in an xattr), so
-    # every non-directory entry the sender counted is one file here (opencloud's 413 symlinks failed the plain reg count, 2026-12-09)
+    # every non-directory entry the sender counted is one file here (413 symlinks in one app's tree failed the plain reg count)
     want_reg=$(awk '/^Number of files:/ { for (i = 1; i <= NF; i++) if ($i ~ /^[(]?(reg|link|dev|special):$/) { v = $(i + 1); gsub(/[^0-9]/, "", v); n += v } } END { print n + 0 }' "$dir/meta/$into.stats")
     want_size=$(sed -n 's/^Total file size: \([0-9]*\) bytes.*/\1/p' "$dir/meta/$into.stats")
     dbn=$(awk -F'\t' -v p="$into/" 'index($1, p) == 1 { n++ } END { print n + 0 }' "$dir/meta/sqlite.tsv" 2>/dev/null || echo 0)
@@ -63,7 +63,7 @@ verify_files() { # id dir into...
   while IFS=$'\t' read -r db _ _; do
     [ -n "$db" ] || continue
     # immutable: the copy is read as a plain file; a WAL-mode database opened normally (even read-only) leaves -wal/-shm beside it,
-    # which the next push's excludes never remove and the next count sees (cv-manager failed so, 2026-12-10)
+    # which the next push's excludes never remove and the next count sees (one app failed so)
     r=$(sqlite3 -readonly "file:$dir/data/$db?immutable=1" 'PRAGMA integrity_check' 2>&1) || true
     [ "$r" = ok ] || why+="$db: integrity_check: $r; "
   done <"$dir/meta/sqlite.tsv"
@@ -81,7 +81,7 @@ verify_stream() { # id dataset
   udevadm settle --timeout=60 || true
   for _ in $(seq 1 30); do [ -e "$dev" ] && break; sleep 1; done
   # filesystems only (-p -u filesystem): a replicated volume's backing zvol also carries the DRBD metadata, which plain blkid reports
-  # as the TYPE ("drbd", usage raid; every stream failed with "check status 99", 2026-12-10)
+  # as the TYPE ("drbd", usage raid; every stream failed with "check status 99")
   fstype=$(blkid -p -u filesystem -o value -s TYPE "$dev" 2>/dev/null || true)
   case "$fstype" in
     xfs) xfs_repair -n "$dev" >/dev/null 2>&1 || r=$? ;;

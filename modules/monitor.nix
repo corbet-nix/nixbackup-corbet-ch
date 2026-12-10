@@ -581,7 +581,7 @@ in
             # ── ${name} (${t.kind}) ──────────────────────────────────────────
             # Each row is evaluated in its own subshell WITH errexit, and an abort of that subshell is caught and published as a failure
             # of THAT row: the unit script runs under `set -e` (NixOS default), where one unguarded failing command used to end the whole
-            # monitor silently (exit 1, nothing logged) and stop every row after it. 2026-10-28.
+            # monitor silently (exit 1, nothing logged) and stop every row after it.
             set +e
             (
               set -e

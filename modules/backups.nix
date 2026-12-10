@@ -120,7 +120,7 @@ let
     if [ "$(show ConditionResult)" = no ]; then echo "backup-proof ${name}: $u was skipped by its condition: nothing to prove"; exit 1; fi
     # this run's main process EXITED after this run began; a run that ExecCondition stopped leaves the previous run's ExecMain* values, which
     # all lie before it. Not the main process's START: systemd stamps it at the fork, BEFORE it records the unit's InactiveExit, so for a
-    # unit whose first command is its main one the start reads a fraction of a millisecond earlier than the run (2026-12-10: every such
+    # unit whose first command is its main one the start reads a fraction of a millisecond earlier than the run (every such
     # proof was skipped as "nothing to prove")
     started=$(show InactiveExitTimestampMonotonic); ended=$(show ExecMainExitTimestampMonotonic)
     if [ "''${ended:-0}" -lt "''${started:-0}" ]; then echo "backup-proof ${name}: $u did not run its main process (ExecCondition): nothing to prove"; exit 1; fi

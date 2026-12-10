@@ -132,7 +132,7 @@ in
       cfg.streams;
 
     # NixOS's /etc/ssh/ssh_config includes no ssh_config.d/*.conf, so the alias goes into ssh_config itself (a snippet there was never read:
-    # every round failed with "Could not resolve hostname", 2026-12-09).
+    # every round failed with "Could not resolve hostname").
     programs.ssh.extraConfig = ''
       Host ${cfg.hostAlias}
         HostName ${cfg.hostName}

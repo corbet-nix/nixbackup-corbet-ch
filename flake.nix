@@ -653,7 +653,7 @@
               ok "zfs list -H -o name -t filesystem,volume tank"
               ok "zfs list -H -o name -t snapshot -s creation -d 1 $p/forgejo"
               ok "zfs recv -F $p/forgejo"
-              ok "zfs destroy '$p/forgejo@2026-01-01-020000,2026-01-02-020000'"
+              ok "zfs destroy '$p/forgejo@2000-01-01-020000,2000-01-02-020000'"
               no "zfs recv -u -F tank/backups/streams/node-b/drbd/forgejo"
               no "zfs destroy $p/forgejo"
               no "zfs rename $p/forgejo $p/other"
@@ -741,7 +741,7 @@
               };
               # the existing kinds, registered in the next step of the rule (their proofs exist per module today)
               pending = {
-                btrbk-nixbackup = "btrbkPush: no user in the fleet (the e2-micro left btrfs on 2026-12-09); its proof (the target's newest received snapshot, read over ssh) comes with its next user";
+                btrbk-nixbackup = "btrbkPush: no user in the fleet (the last one left btrfs); its proof (the target's newest received snapshot, read over ssh) comes with its next user";
               };
               unregistered = h:
                 let reg = map (e: e.unit) (lib.attrValues h.config.nixbackup.backups); in
@@ -932,7 +932,7 @@
           # 3a2. A source leaf whose destination dataset does not exist (a dataset made since the last bootstrap run) must become a
           #      FINDING ("missing-on-dest", "no-snapshot"), never an abort: the unit script runs under `set -e` and `pipefail`, so
           #      `e=$(zfs list ... | sort | tail -1)` of a missing dataset used to end the whole monitor silently (exit 1, nothing logged),
-          #      and every row after it (znapzend-zfs, znapzend-journal, zpool-scrub ...) stopped reporting for days (2026-10-28).
+          #      and every row after it (znapzend-zfs, znapzend-journal, zpool-scrub ...) stopped reporting for days.
           monitor-dynamic-survives-a-source-without-a-destination =
             pkgs.runCommand "nixbackup-check-monitor-missing-destination"
               {
@@ -1017,7 +1017,7 @@
           # back to the declared value without one.
           # A proof unit EXECUTED (systemctl mocked, the state and textfile directories moved into the build): a passing proof writes
           # the time of the pass and the limit (period + declared run until measured), no failure; a failing one writes the time of
-          # the failure, keeps the time of the last pass and fails the unit. The job's timestamps are srv's real ones of a oneshot whose
+          # the failure, keeps the time of the last pass and fails the unit. The job's timestamps are real ones of a oneshot whose
           # first command is its main one (its start stamped before the run's InactiveExit): it must be proven, and a run whose main
           # process exited before the run began (ExecCondition stopped it) must be skipped.
           backup-proof-readings =
@@ -1040,7 +1040,7 @@
                 cond = lib.removePrefix "+" sc.ExecCondition; run = sc.ExecStart; post = lib.removePrefix "+" sc.ExecStopPost;
               }) ''
               mkdir -p bin /tmp/nbr-textfile /tmp/nbr-state
-              # the job's properties as systemd reports them after a oneshot whose first command is its main one (srv, 2026-12-10): the main
+              # the job's properties as systemd reports them after a oneshot whose first command is its main one: the main
               # process's start is stamped at the fork, 869 us BEFORE the run's InactiveExit; it exits 10 s later. MAIN_EXIT overrides the exit
               printf '#!/bin/sh\ncase "$3" in ConditionResult) echo yes ;; InactiveExitTimestampMonotonic) echo 112188313518 ;; ExecMainStartTimestampMonotonic) echo 112188312649 ;; ExecMainExitTimestampMonotonic) echo "''${MAIN_EXIT:-112198480000}" ;; InactiveExitTimestamp) date -d "-1 minute" ;; esac\n' > bin/systemctl
               chmod +x bin/systemctl
@@ -1232,11 +1232,11 @@
                 }
                 mockjournalctl() {
                   case "$*" in
-                    *_SYSTEMD_INVOCATION_ID=OLD*) echo "Oct 28 03:11:11 srv fake[1]: cannot send solid/x" ;;
-                    *_SYSTEMD_INVOCATION_ID=NEW*) echo "Oct 28 04:37:00 srv fake[2]: done with backupset solid/x" ;;
-                    *_SYSTEMD_INVOCATION_ID=BAD*) echo "Oct 28 04:37:00 srv fake[2]: cannot send solid/y" ;;
-                    *_SYSTEMD_INVOCATION_ID=KILLED*) echo "Oct 28 04:39:00 srv fake[3]: working" ; echo "Oct 28 04:40:00 srv systemd[1]: fake.service: Failed to start: cannot send (timeout)" ;;
-                    *--since*) echo "Oct 28 03:11:11 srv fake[1]: cannot send solid/window" ;;
+                    *_SYSTEMD_INVOCATION_ID=OLD*) echo "Oct 28 03:11:11 host-a fake[1]: cannot send tank/x" ;;
+                    *_SYSTEMD_INVOCATION_ID=NEW*) echo "Oct 28 04:37:00 host-a fake[2]: done with backupset tank/x" ;;
+                    *_SYSTEMD_INVOCATION_ID=BAD*) echo "Oct 28 04:37:00 host-a fake[2]: cannot send tank/y" ;;
+                    *_SYSTEMD_INVOCATION_ID=KILLED*) echo "Oct 28 04:39:00 host-a fake[3]: working" ; echo "Oct 28 04:40:00 host-a systemd[1]: fake.service: Failed to start: cannot send (timeout)" ;;
+                    *--since*) echo "Oct 28 03:11:11 host-a fake[1]: cannot send tank/window" ;;
                   esac
                 }
                 PRELUDE
@@ -1315,16 +1315,16 @@
 
                 # Sunday noon: Friday's run, not a phantom Saturday/Sunday one.
                 case_is "a weekend evaluation looks back to Friday" \
-                  "2026-08-02 12:00:00" "2026-07-31 03:00:00"
+                  "2015-08-02 12:00:00" "2015-07-31 03:00:00"
                 # Wednesday, before today's run is due: Tuesday's, not today's.
                 case_is "before the day's run is due, the previous run counts" \
-                  "2026-07-29 02:00:00" "2026-07-28 03:00:00"
+                  "2015-07-29 02:00:00" "2015-07-28 03:00:00"
                 # Wednesday, after it is due: today's.
                 case_is "after the day's run is due, today's run counts" \
-                  "2026-07-29 04:00:00" "2026-07-29 03:00:00"
+                  "2015-07-29 04:00:00" "2015-07-29 03:00:00"
                 # Exactly at the run time: today's (>=, not >).
                 case_is "the run minute itself already counts as today's run" \
-                  "2026-07-29 03:00:00" "2026-07-29 03:00:00"
+                  "2015-07-29 03:00:00" "2015-07-29 03:00:00"
 
                 [ "$fail" -eq 0 ] || exit 1
                 echo "cadence resolves correctly" > $out
