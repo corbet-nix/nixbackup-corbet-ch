@@ -206,6 +206,32 @@ let
         '';
       };
 
+      runtimeFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = ''
+          kind stampfile only: a file holding a whole number of seconds that the job's MEASURED run takes (written by the job's proof,
+          nixbackup.backups). The limit becomes `maxAgeHours` (the schedule's period) plus that many seconds, compared in seconds;
+          `runtimeDefaultSeconds` until the file exists.
+        '';
+      };
+
+      runtimeDefaultSeconds = lib.mkOption {
+        type = lib.types.ints.unsigned;
+        default = 0;
+        description = "kind stampfile with `runtimeFile`: the run time assumed while nothing has been measured yet.";
+      };
+
+      pendingSince = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = ''
+          kind stampfile only: a file whose modification time is when the target was registered. A missing stamp is PENDING (pushed as
+          healthy, with the reason) until one limit has passed since then, and a failure after that: a new target is not red before its
+          first scheduled run could have written the stamp.
+        '';
+      };
+
       excludePatterns = lib.mkOption {
         type = lib.types.listOf lib.types.str;
         default = [ ];
@@ -657,7 +683,19 @@ in
                 done
               ''}
               ${lib.optionalString (t.kind == "stampfile") ''
+                limit_s=$(( ${toString t.maxAgeHours} * 3600 ))
+                ${lib.optionalString (t.runtimeFile != null) ''
+                  rt=$(tr -dc '0-9' < ${lib.escapeShellArg t.runtimeFile} 2>/dev/null || true)
+                  limit_s=$(( limit_s + ''${rt:-${toString t.runtimeDefaultSeconds}} ))
+                ''}
+                pending=""
                 for f in ${lib.escapeShellArgs t.paths}; do
+                  ${lib.optionalString (t.pendingSince != null) ''
+                    if [ ! -r "$f" ] && [ -e ${lib.escapeShellArg t.pendingSince} ] \
+                      && [ $(( now - $(stat -c %Y ${lib.escapeShellArg t.pendingSince}) )) -le "$limit_s" ]; then
+                      pending="$pending $(basename "$f")"; continue
+                    fi
+                  ''}
                   if [ ! -r "$f" ]; then fail="$fail $(basename "$f")(missing)"; continue; fi
                   e=$(tr -dc '0-9' < "$f")
                   if [ -z "$e" ]; then fail="$fail $(basename "$f")(empty)"; continue; fi
@@ -775,7 +813,9 @@ in
                 ''}
               ''}
 
-              if [ -n "$fail" ]; then
+              if [ -z "$fail" ] && [ -z "$oldest" ] && [ -n "''${pending:-}" ]; then
+                push ${lib.escapeShellArg name} true "pending: no stamp yet ($pending), within the first limit since the registration"
+              elif [ -n "$fail" ]; then
                 push ${lib.escapeShellArg name} false "unavailable:$fail"
               elif [ -z "$oldest" ]; then
                 push ${lib.escapeShellArg name} false "no backup artifact found"
@@ -793,7 +833,13 @@ in
                       fi
                     ''
                   else
-                    ''
+                    (if (t.kind == "stampfile" && t.runtimeFile != null) then ''
+                      if [ $(( now - oldest )) -gt "$limit_s" ]; then
+                        push ${lib.escapeShellArg name} false "stale: ''${agehrs}h old (limit $(( limit_s / 60 )) min: the schedule's period plus the measured run)$detail"
+                      else
+                        push ${lib.escapeShellArg name} true ""
+                      fi
+                    '' else ''
                       if [ "$agehrs" -gt ${toString t.maxAgeHours} ]; then
                         push ${lib.escapeShellArg name} false "stale: ''${agehrs}h old (limit ${toString t.maxAgeHours}h)$detail"
                       elif [ -n "$detail" ]; then
@@ -804,7 +850,7 @@ in
                       else
                         push ${lib.escapeShellArg name} true ""
                       fi
-                    ''
+                    '')
                 }
               fi
             )

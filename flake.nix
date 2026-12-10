@@ -765,7 +765,8 @@
             assert unregistered host == [ ] || throw "backup-proofs: units of the nixbackup modules that are not registered in nixbackup.backups: ${toString (unregistered host)}";
             assert unregistered withStray == [ "nixbackup-stray" ] || throw "backup-proofs: an unregistered unit went unnoticed";
             assert host.config.systemd.services.zvol-push-notes-db.unitConfig.OnSuccess == [ "backup-proof-zvol-push-notes-db.service" ];
-            assert host.config.nixbackup.monitor.targets.proof-zvol-push-notes-db.maxAgeHours == 26; # a daily timer + 5 min -> 25 h, + 1
+            assert host.config.nixbackup.monitor.targets.proof-zvol-push-notes-db.maxAgeHours == 24; # the period of a daily timer
+            assert host.config.nixbackup.monitor.targets.proof-zvol-push-notes-db.runtimeDefaultSeconds == 300; # runMinutes until measured
             assert evaluates (job { startAt = "*-*-* 02:00:00 Europe/Zurich"; } // { nixbackup.backups.j = { unit = "j"; inherit proof; runMinutes = 1; }; });
             assert !evaluates (job { startAt = "daily"; } // { nixbackup.backups.j = { unit = "j"; runMinutes = 1; }; });
             assert !evaluates (job { } // { nixbackup.backups.j = { unit = "j"; inherit proof; runMinutes = 1; }; });
@@ -1010,6 +1011,57 @@
           #      mocks, on two stampfile rows of which the FIRST aborts (an unguarded failing command under errexit). The abort must be
           #      published for that row ("evaluation aborted"), the SECOND row must still be evaluated and published, the script must
           #      end 0, and it must also end 0 when the push endpoint is unreachable (errexit must not reach the abort handler).
+          # A proof row (nixbackup.backups) EXECUTED: a missing stamp is pending (healthy, with the reason) within one limit of the
+          # registration and a failure after it; the limit is the period plus the MEASURED run time (the runtime file) and only falls
+          # back to the declared value without one.
+          monitor-proof-row-pending-and-measured-limit =
+            let
+              mini = lib.nixosSystem {
+                inherit system;
+                modules = [
+                  self.nixosModules.monitor
+                  bareStubs
+                  {
+                    nixbackup.monitor = {
+                      enable = true;
+                      pushUrl = "https://status.invalid/api";
+                      targets.proof-j = {
+                        kind = "stampfile";
+                        maxAgeHours = 24;
+                        paths = [ "/tmp/nbp-stamp" ];
+                        runtimeFile = "/tmp/nbp-runtime";
+                        runtimeDefaultSeconds = 300;
+                        pendingSince = "/tmp/nbp-registered";
+                      };
+                    };
+                  }
+                ];
+              };
+            in
+            pkgs.runCommand "nixbackup-check-monitor-proof-row"
+              {
+                script = mini.config.systemd.services.nixbackup-monitor.script;
+                passAsFile = [ "script" ];
+              }
+              ''
+                echo 'mockcurl() { echo "$*" >> "$PUSHLOG"; return 0; }' > ./prelude.sh
+                sed -e 's|curl -sf -g|mockcurl|' "$scriptPath" > ./body.sh
+                cat ./prelude.sh ./body.sh > ./run.sh
+                export PATH="${lib.makeBinPath [ pkgs.coreutils pkgs.gnused pkgs.gnugrep pkgs.gawk pkgs.bash ]}"
+                export PUSHLOG=$PWD/push.log
+                row() { : > push.log; bash ./run.sh > out.txt 2> err.txt || { cat err.txt; exit 1; }; cat push.log; }
+                rm -f /tmp/nbp-stamp /tmp/nbp-runtime
+                touch -d "-2 hours" /tmp/nbp-registered
+                row | grep -q 'proof-j.*success=true.*pending' || { echo "FAIL — a fresh registration without a stamp is not pending"; cat push.log; exit 1; }
+                touch -d "-25 hours" /tmp/nbp-registered
+                row | grep -q 'proof-j.*success=false' || { echo "FAIL — a registration older than one limit without a stamp is not red"; cat push.log; exit 1; }
+                date -d "-24 hours -2 minutes" +%s > /tmp/nbp-stamp
+                row | grep -q 'proof-j.*success=true' || { echo "FAIL — 24 h 2 min is within 24 h + the declared 5 min"; cat push.log; exit 1; }
+                echo 60 > /tmp/nbp-runtime
+                row | grep -q 'proof-j.*success=false' || { echo "FAIL — 24 h 2 min exceeds 24 h + the measured 60 s"; cat push.log; exit 1; }
+                echo "pending within the first limit, red after it; the limit is the period plus the measured run" > $out
+              '';
+
           monitor-one-rows-abort-is-isolated =
             let
               mini = lib.nixosSystem {

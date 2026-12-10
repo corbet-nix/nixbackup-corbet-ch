@@ -13,10 +13,13 @@
 #                               of an exec job). It runs `<proof> <epoch of the run's start>` and FAILS when the proof fails; on a
 #                               pass it writes the bare epoch /var/lib/nixbackup/proofs/<id>. A run skipped by a Condition*= or an
 #                               ExecCondition= proves nothing and writes nothing (the stamp ages, which is the truth).
-#   monitor target proof-<id>   a stampfile row of nixbackup.monitor (when it is enabled) whose deadline is DERIVED: the period of the
-#                               job's timer (or of the schedule that bounds an event-started job) plus the measured run time, rounded
-#                               up to whole hours, plus one hour (the monitor compares whole hours). A failed job (no OnSuccess), a
-#                               failed proof and a dead timer all age the stamp.
+#   monitor target proof-<id>   a stampfile row of nixbackup.monitor (when it is enabled) whose limit is DERIVED: the period of the
+#                               job's timer (or of the schedule that bounds an event-started job) plus the run time the system
+#                               MEASURED (the longest of the last 14 passes, from the run's start to its proof, kept by the proof unit
+#                               in /var/lib/nixbackup/proofs/.<id>.runtime; the declared `runMinutes` only until the first pass).
+#                               A failed job (no OnSuccess), a failed proof and a dead timer all age the stamp. A new registration
+#                               is PENDING, not red, until one limit has passed since it became active (the creation time of
+#                               /var/lib/nixbackup/proofs/.<id>.registered, made once by tmpfiles).
 #
 # Registration is enforced by evaluation: `proof` has no default, a job without a timer must name what bounds it, and a timer whose
 # calendar has no derivable period is refused. The nixbackup modules register their own job units; the flake check `backup-proofs`
@@ -68,8 +71,6 @@ let
     let ps = map (periodOf name) (calendarsOf name e); in
     if ps == [ ] then throw "nixbackup.backups.${name}: the unit ${e.unit} has no timer with an OnCalendar; name the schedule that bounds it (`schedule`, `boundBy`)"
     else lib.foldl' lib.max 0 ps;
-  # whole hours, rounded up, plus one (the monitor compares whole hours)
-  deadlineHours = name: e: (periodHours name e * 60 + e.runMinutes + 59) / 60 + 1;
 
   proofUnit = name: e: pkgs.writeShellScript "backup-proof-${name}" ''
     set -uo pipefail
@@ -80,7 +81,11 @@ let
     if [ "''${main:-0}" -lt "''${started:-0}" ]; then echo "backup-proof ${name}: $u did not run its main process (ExecCondition): nothing to prove"; exit 0; fi
     start=$(date -d "$(show InactiveExitTimestamp)" +%s) || { echo "backup-proof ${name}: no start time of $u" >&2; exit 1; }
     ${e.proof} "$start" || { echo "backup-proof ${name}: FAILED: the destination does not hold the run of $u started at $(date -u -d "@$start" +%FT%TZ)" >&2; exit 1; }
-    date +%s >${stateDir}/.${name}.tmp && mv -f ${stateDir}/.${name}.tmp ${stateDir}/${name}
+    now=$(date +%s)
+    # the measured run (start to proof), the last 14 kept; the longest is the run-time part of the monitor's limit
+    { tail -n 13 ${stateDir}/.${name}.runs 2>/dev/null; echo $(( now - start )); } >${stateDir}/.${name}.runs.tmp && mv -f ${stateDir}/.${name}.runs.tmp ${stateDir}/.${name}.runs
+    sort -n ${stateDir}/.${name}.runs | tail -n 1 >${stateDir}/.${name}.runtime.tmp && mv -f ${stateDir}/.${name}.runtime.tmp ${stateDir}/.${name}.runtime
+    echo "$now" >${stateDir}/.${name}.tmp && mv -f ${stateDir}/.${name}.tmp ${stateDir}/${name}
     echo "backup-proof ${name}: the run of $u started at $(date -u -d "@$start" +%FT%TZ) arrived"
   '';
 in
@@ -103,7 +108,7 @@ in
         };
         runMinutes = lib.mkOption {
           type = lib.types.ints.positive;
-          description = "The measured duration of one run (from the job's journal), part of the derived deadline.";
+          description = "The duration of one run as measured once (from the job's journal): the run-time part of the monitor's limit until the proof unit has measured a run itself.";
         };
         schedule = lib.mkOption {
           type = lib.types.nullOr (lib.types.either lib.types.str (lib.types.listOf lib.types.str));
@@ -124,10 +129,11 @@ in
           { assertion = (e.schedule == null) == (e.boundBy == null); message = "nixbackup.backups.${name}: `schedule` and `boundBy` go together (the schedule that bounds an event-started job, and its event)"; }
           { assertion = e.schedule != null || timerOf name e != null; message = "nixbackup.backups.${name}: the unit ${e.unit} has no timer; name the schedule and the event that bound it (`schedule`, `boundBy`)"; }
           # forces the derivation on every host, monitored or not: an underivable calendar fails here, not first on the monitoring host
-          { assertion = (e.schedule == null && timerOf name e == null) || deadlineHours name e > 0; message = "nixbackup.backups.${name}: no deadline"; }
+          { assertion = (e.schedule == null && timerOf name e == null) || periodHours name e > 0; message = "nixbackup.backups.${name}: no period"; }
         ])
         cfg);
-      systemd.tmpfiles.rules = [ "d ${stateDir} 0755 root root -" ];
+      # `f` creates each registration marker once: its time is when the registration became active (the clock of "pending")
+      systemd.tmpfiles.rules = [ "d ${stateDir} 0755 root root -" ] ++ map (name: "f ${stateDir}/.${name}.registered 0644 root root -") (lib.attrNames cfg);
       systemd.services = lib.mkMerge (lib.mapAttrsToList
         (name: e: {
           ${e.unit}.unitConfig.OnSuccess = [ "backup-proof-${name}.service" ];
@@ -139,7 +145,14 @@ in
         })
         cfg);
       nixbackup.monitor.targets = lib.mkIf config.nixbackup.monitor.enable (lib.mapAttrs'
-        (name: e: lib.nameValuePair "proof-${name}" { kind = "stampfile"; paths = [ "${stateDir}/${name}" ]; maxAgeHours = deadlineHours name e; })
+        (name: e: lib.nameValuePair "proof-${name}" {
+          kind = "stampfile";
+          paths = [ "${stateDir}/${name}" ];
+          maxAgeHours = periodHours name e;
+          runtimeFile = "${stateDir}/.${name}.runtime";
+          runtimeDefaultSeconds = e.runMinutes * 60;
+          pendingSince = "${stateDir}/.${name}.registered";
+        })
         (lib.filterAttrs (_: e: e.monitor) cfg));
     })
   ];

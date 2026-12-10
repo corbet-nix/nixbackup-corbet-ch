@@ -329,9 +329,11 @@ an executable run as `<proof> <epoch of the run's start>` that reads the
 destination with the destination's own tools. For every entry the module adds
 `backup-proof-<id>.service` (started by the job's `OnSuccess=`; it fails when the
 proof fails and, on a pass, writes `/var/lib/nixbackup/proofs/<id>`) and, when
-`nixbackup.monitor` is enabled, a stampfile target `proof-<id>` whose deadline is
-derived from the job's timer: its period plus `runMinutes`, in whole hours, plus
-one. The nixbackup modules register their own jobs; the flake check
+`nixbackup.monitor` is enabled, a stampfile target `proof-<id>` whose limit is
+derived: the period of the job's timer plus the run time the system measured (the
+longest of the last 14 passes, kept by the proof unit; `runMinutes` only until the
+first pass). A new registration is pending, not red, until one limit has passed
+since it became active. The nixbackup modules register their own jobs; the flake check
 `backup-proofs` proves that every unit they create is registered, and that a
 declaration without a proof, without a bounding schedule or with an underivable
 calendar does not evaluate.
@@ -340,7 +342,7 @@ calendar does not evaluate.
 |---|---|---|---|
 | `...unit` | string | required (no default) | The job's systemd service. |
 | `...proof` | path | required (no default) | The destination-side proof of this run. |
-| `...runMinutes` | positive int | required (no default) | Measured duration of one run. |
+| `...runMinutes` | positive int | required (no default) | Run time assumed until the proof unit has measured one. |
 | `...schedule` | null or calendar string(s) | `null` | For a job without a timer: the schedule that bounds it. |
 | `...boundBy` | null or string | `null` | For a job without a timer: the event that starts it. |
 | `...monitor` | bool | `true` | Add the `proof-<id>` row to `nixbackup.monitor`. |
