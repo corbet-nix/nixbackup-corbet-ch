@@ -484,7 +484,8 @@ in
           root=${lib.escapeShellArg (toString cfg.rootDir)}
           s=$root/state/stamp-${mode}
           [ -e "$s" ] && [ "$(tr -dc 0-9 < "$s")" -ge "$1" ] || { echo "mail export ${mode}: no stamp of this run" >&2; exit 1; }
-          for a in ${lib.escapeShellArgs (lib.attrNames cfg.accounts)}; do
+          # an account's tree is its `directory` (the attribute name only by default); the daily mirror has a Maildir only where `mail` is on
+          for a in ${lib.escapeShellArgs (map (a: a.directory) (lib.attrValues (if mode == "daily" then lib.filterAttrs (_: a: a.mail) cfg.accounts else cfg.accounts)))}; do
             ${if mode == "daily" then ''d=$root/current/$a/Maildir'' else ''d=$root/full/$(date -d "@$1" +%Y-%m)/$a''}
             [ -d "$d" ] || { echo "mail export ${mode}: $d is missing" >&2; exit 1; }
           done
