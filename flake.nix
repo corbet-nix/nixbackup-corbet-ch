@@ -1010,6 +1010,44 @@
           # A proof row (nixbackup.backups) EXECUTED: a missing stamp is pending (healthy, with the reason) within one limit of the
           # registration and a failure after it; the limit is the period plus the MEASURED run time (the runtime file) and only falls
           # back to the declared value without one.
+          # A proof unit EXECUTED (systemctl mocked, the state and textfile directories moved into the build): a passing proof writes
+          # failed 0, the time of the pass and the limit (period + declared run until measured); a failing one writes failed 1, keeps
+          # the time of the last pass and fails the unit.
+          backup-proof-readings =
+            let
+              mini = lib.nixosSystem {
+                inherit system;
+                modules = [
+                  self.nixosModules.backups
+                  bareStubs
+                  {
+                    nixbackup.textfileDir = "/tmp/nbr-textfile";
+                    systemd.services.j = { script = "true"; startAt = "*-*-* 02:00:00"; };
+                    nixbackup.backups.j = { unit = "j"; runMinutes = 5; proof = pkgs.writeShellScript "proof" "[ -e /tmp/nbr-ok ]"; };
+                  }
+                ];
+              };
+            in
+            pkgs.runCommand "nixbackup-check-backup-proof-readings" { unit = mini.config.systemd.services.backup-proof-j.serviceConfig.ExecStart; } ''
+              mkdir -p bin /tmp/nbr-textfile /tmp/nbr-state
+              printf '#!/bin/sh\ncase "$3" in ConditionResult) echo yes ;; InactiveExitTimestampMonotonic) echo 1 ;; ExecMainStartTimestampMonotonic) echo 2 ;; InactiveExitTimestamp) date -d "-1 minute" ;; esac\n' > bin/systemctl
+              chmod +x bin/systemctl
+              sed -e 's|/var/lib/nixbackup/proofs|/tmp/nbr-state|g' "$unit" > run.sh
+              export PATH="$PWD/bin:${lib.makeBinPath [ pkgs.coreutils pkgs.bash pkgs.gnused pkgs.gnugrep ]}"
+              f=/tmp/nbr-textfile/nixbackup-proof-j.prom
+              touch /tmp/nbr-ok
+              bash run.sh > out.txt 2>&1 || { echo "FAIL — a passing proof failed"; cat out.txt; exit 1; }
+              grep -q '^corbet_backup_proof_failed{backup="j",unit="j"} 0$' $f || { echo "FAIL — no failed 0"; cat $f; exit 1; }
+              grep -q '^corbet_backup_proof_deadline_seconds{backup="j",unit="j"} 864[0-9][0-9]$' $f || { echo "FAIL — the limit is not period + measured run"; cat $f; exit 1; }
+              last=$(sed -n 's/^corbet_backup_proof_last_success_timestamp_seconds{backup="j",unit="j"} //p' $f)
+              [ -n "$last" ] || { echo "FAIL — no last success"; cat $f; exit 1; }
+              rm /tmp/nbr-ok
+              if bash run.sh > out.txt 2>&1; then echo "FAIL — a failing proof passed"; exit 1; fi
+              grep -q '^corbet_backup_proof_failed{backup="j",unit="j"} 1$' $f || { echo "FAIL — no failed 1"; cat $f; exit 1; }
+              grep -q "^corbet_backup_proof_last_success_timestamp_seconds{backup=\"j\",unit=\"j\"} $last$" $f || { echo "FAIL — the last pass was not kept"; cat $f; exit 1; }
+              echo "a pass writes failed 0, its time and the limit; a failure writes failed 1 and keeps the last pass" > $out
+            '';
+
           monitor-proof-row-pending-and-measured-limit =
             let
               mini = lib.nixosSystem {

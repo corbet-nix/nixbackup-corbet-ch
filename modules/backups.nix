@@ -28,6 +28,7 @@
 
 let
   cfg = config.nixbackup.backups;
+  cfg' = config.nixbackup;
   stateDir = "/var/lib/nixbackup/proofs";
 
   weekdays = [ "Mon" "Tue" "Wed" "Thu" "Fri" "Sat" "Sun" ];
@@ -74,26 +75,60 @@ let
     if ps == [ ] then throw "nixbackup.backups.${name}: the unit ${e.unit} has no timer with an OnCalendar; name the schedule that bounds it (`schedule`, `boundBy`)"
     else lib.foldl' lib.max 0 ps;
 
+  # The readings of a proof (node_exporter textfile series, when `nixbackup.textfileDir` is set): the observability box compares them
+  # (corbet_backup_proof_*, one family; the alert rules are derived from the registry by the host's flake). Written by every proof that
+  # ran: failed 1/0, the time of the last pass (kept across a failure), and the limit (the period plus the measured run).
+  readings = name: e: lib.optionalString (cfg'.textfileDir != null) ''
+    readings() { # readings <failed 0|1>
+      local f=${cfg'.textfileDir}/nixbackup-proof-${name}.prom last rt
+      last=$(cat ${stateDir}/${name} 2>/dev/null | tr -dc 0-9)
+      rt=$(cat ${stateDir}/.${name}.runtime 2>/dev/null | tr -dc 0-9)
+      {
+        echo "# TYPE corbet_backup_proof_failed gauge"
+        echo "corbet_backup_proof_failed{backup=\"${name}\",unit=\"${e.unit}\"} $1"
+        echo "# TYPE corbet_backup_proof_deadline_seconds gauge"
+        echo "corbet_backup_proof_deadline_seconds{backup=\"${name}\",unit=\"${e.unit}\"} $(( ${toString (periodHours name e)} * 3600 + ''${rt:-${toString (e.runMinutes * 60)}} ))"
+        if [ -n "$last" ]; then
+          echo "# TYPE corbet_backup_proof_last_success_timestamp_seconds gauge"
+          echo "corbet_backup_proof_last_success_timestamp_seconds{backup=\"${name}\",unit=\"${e.unit}\"} $last"
+        fi
+      } >"$f.tmp" && mv -f "$f.tmp" "$f"
+    }
+  '';
+
   proofUnit = name: e: pkgs.writeShellScript "backup-proof-${name}" ''
     set -uo pipefail
     u=${lib.escapeShellArg e.unit}
     show() { systemctl show -P "$1" "$u"; }
+    ${if cfg'.textfileDir != null then readings name e else "readings() { :; }"}
     if [ "$(show ConditionResult)" = no ]; then echo "backup-proof ${name}: $u was skipped by its condition: nothing to prove"; exit 0; fi
     started=$(show InactiveExitTimestampMonotonic); main=$(show ExecMainStartTimestampMonotonic)
     if [ "''${main:-0}" -lt "''${started:-0}" ]; then echo "backup-proof ${name}: $u did not run its main process (ExecCondition): nothing to prove"; exit 0; fi
-    start=$(date -d "$(show InactiveExitTimestamp)" +%s) || { echo "backup-proof ${name}: no start time of $u" >&2; exit 1; }
-    ${e.proof} "$start" || { echo "backup-proof ${name}: FAILED: the destination does not hold the run of $u started at $(date -u -d "@$start" +%FT%TZ)" >&2; exit 1; }
+    start=$(date -d "$(show InactiveExitTimestamp)" +%s) || { echo "backup-proof ${name}: no start time of $u" >&2; readings 1; exit 1; }
+    ${e.proof} "$start" || { echo "backup-proof ${name}: FAILED: the destination does not hold the run of $u started at $(date -u -d "@$start" +%FT%TZ)" >&2; readings 1; exit 1; }
     now=$(date +%s)
-    # the measured run (start to proof), the last 14 kept; the longest is the run-time part of the monitor's limit
+    # the measured run (start to proof), the last 14 kept; the longest is the run-time part of the limit
     { tail -n 13 ${stateDir}/.${name}.runs 2>/dev/null; echo $(( now - start )); } >${stateDir}/.${name}.runs.tmp && mv -f ${stateDir}/.${name}.runs.tmp ${stateDir}/.${name}.runs
     sort -n ${stateDir}/.${name}.runs | tail -n 1 >${stateDir}/.${name}.runtime.tmp && mv -f ${stateDir}/.${name}.runtime.tmp ${stateDir}/.${name}.runtime
     echo "$now" >${stateDir}/.${name}.tmp && mv -f ${stateDir}/.${name}.tmp ${stateDir}/${name}
+    readings 0
     echo "backup-proof ${name}: the run of $u started at $(date -u -d "@$start" +%FT%TZ) arrived"
   '';
 in
 {
   # the derived rows go into nixbackup.monitor's targets (inert unless the host enables the monitor)
   imports = [ ./monitor.nix ];
+
+  options.nixbackup.textfileDir = lib.mkOption {
+    type = lib.types.nullOr lib.types.str;
+    default = null;
+    example = "/var/lib/node-exporter-textfile";
+    description = ''
+      node_exporter's textfile directory: every proof of nixbackup.backups writes its readings there (corbet_backup_proof_failed,
+      corbet_backup_proof_last_success_timestamp_seconds, corbet_backup_proof_deadline_seconds; labels backup and unit), for the host's
+      collector. Null: no readings.
+    '';
+  };
 
   options.nixbackup.backups = lib.mkOption {
     default = { };
