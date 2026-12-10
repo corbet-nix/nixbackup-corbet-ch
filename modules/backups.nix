@@ -1,0 +1,146 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# backups.nix — the arrival proof of every backup job (nixbackup.backups): a backup counts as done only when its DESTINATION proves
+# that THIS run's data arrived.
+#
+# A job's own exit code is no such proof: znapzend exits 0 when it skips a destination it cannot send to, a copy tool exits 0 when
+# it copied the wrong thing. So every backup job is declared here with a proof, a script that reads the destination with the
+# destination's own tools and checks the run's own artifact (the snapshot it took, the object listing it wrote, the checksum set):
+#
+#   nixbackup.backups.<id> = { unit; proof; runMinutes; [ schedule; boundBy; ] [ monitor; ] }
+#
+# For every entry this module generates:
+#   backup-proof-<id>.service   started by the job's OnSuccess= (oneshot and Type=exec jobs alike; ExecStartPost would run at the start
+#                               of an exec job). It runs `<proof> <epoch of the run's start>` and FAILS when the proof fails; on a
+#                               pass it writes the bare epoch /var/lib/nixbackup/proofs/<id>. A run skipped by a Condition*= or an
+#                               ExecCondition= proves nothing and writes nothing (the stamp ages, which is the truth).
+#   monitor target proof-<id>   a stampfile row of nixbackup.monitor (when it is enabled) whose deadline is DERIVED: the period of the
+#                               job's timer (or of the schedule that bounds an event-started job) plus the measured run time, rounded
+#                               up to whole hours, plus one hour (the monitor compares whole hours). A failed job (no OnSuccess), a
+#                               failed proof and a dead timer all age the stamp.
+#
+# Registration is enforced by evaluation: `proof` has no default, a job without a timer must name what bounds it, and a timer whose
+# calendar has no derivable period is refused. The nixbackup modules register their own job units; the flake check `backup-proofs`
+# proves that every unit they create is registered (or named as not a backup job).
+{ config, lib, pkgs, ... }:
+
+let
+  cfg = config.nixbackup.backups;
+  stateDir = "/var/lib/nixbackup/proofs";
+
+  weekdays = [ "Mon" "Tue" "Wed" "Thu" "Fri" "Sat" "Sun" ];
+  # the days a weekday expression names: "Mon..Fri", "Sat,Sun", "Mon"
+  daysOf = expr: lib.unique (lib.concatMap
+    (part:
+      let r = lib.splitString ".." part; idx = d: lib.lists.findFirstIndex (x: x == d) (throw "nixbackup.backups: unknown weekday ${d}") weekdays; in
+      if builtins.length r == 2 then lib.range (idx (builtins.elemAt r 0)) (idx (builtins.elemAt r 1)) else [ (idx part) ])
+    (lib.splitString "," expr));
+  # the longest gap, in days, between the runs of a weekly day set
+  maxGapDays = days:
+    let s = lib.sort lib.lessThan days; n = builtins.length s; in
+    lib.foldl' lib.max 0 (lib.imap0 (i: d: (if i + 1 < n then builtins.elemAt s (i + 1) else builtins.head s + 7) - d) s);
+  # The period of one OnCalendar expression, in hours: the shorthands, `[<weekdays>] *-*-* HH:MM[:SS] [<zone>]` and `*-*-* *:MM[:SS]`.
+  # Anything else is refused: a deadline is never guessed.
+  periodOf = id: cal:
+    let
+      words = lib.filter (w: w != "") (lib.splitString " " cal);
+      # a trailing time zone (Europe/Zurich, UTC) does not change the period
+      noZone = if builtins.length words > 1 && builtins.match "[A-Za-z_]+(/[A-Za-z_]+)*" (lib.last words) != null
+        && builtins.match "(Mon|Tue|Wed|Thu|Fri|Sat|Sun).*" (lib.last words) == null then lib.init words else words;
+      hasDays = noZone != [ ] && builtins.match "(Mon|Tue|Wed|Thu|Fri|Sat|Sun)[.,A-Za-z]*" (builtins.head noZone) != null;
+      days = if hasDays then daysOf (builtins.head noZone) else lib.range 0 6;
+      rest = if hasDays then builtins.tail noZone else noZone;
+      expr = lib.concatStringsSep " " rest;
+      bad = throw "nixbackup.backups.${id}: cannot derive a period from the calendar \"${cal}\" (supported: hourly, daily, weekly, [<weekdays>] *-*-* HH:MM[:SS] [<zone>], *-*-* *:MM[:SS])";
+    in
+    if expr == "hourly" || builtins.match "\\*-\\*-\\* \\*:[0-9]{2}(:[0-9]{2})?" expr != null then 1
+    else if expr == "daily" || builtins.match "\\*-\\*-\\* [0-9]{1,2}:[0-9]{2}(:[0-9]{2})?" expr != null then 24 * maxGapDays days
+    else if expr == "weekly" then 168
+    else bad;
+
+  timerOf = name: e: config.systemd.timers.${e.unit} or null;
+  calendarsOf = name: e:
+    let
+      t = timerOf name e;
+      c = if e.schedule != null then e.schedule else if t == null then null else t.timerConfig.OnCalendar or null;
+    in
+    if c == null then [ ] else lib.toList c;
+  periodHours = name: e:
+    let ps = map (periodOf name) (calendarsOf name e); in
+    if ps == [ ] then throw "nixbackup.backups.${name}: the unit ${e.unit} has no timer with an OnCalendar; name the schedule that bounds it (`schedule`, `boundBy`)"
+    else lib.foldl' lib.max 0 ps;
+  # whole hours, rounded up, plus one (the monitor compares whole hours)
+  deadlineHours = name: e: (periodHours name e * 60 + e.runMinutes + 59) / 60 + 1;
+
+  proofUnit = name: e: pkgs.writeShellScript "backup-proof-${name}" ''
+    set -uo pipefail
+    u=${lib.escapeShellArg e.unit}
+    show() { systemctl show -P "$1" "$u"; }
+    if [ "$(show ConditionResult)" = no ]; then echo "backup-proof ${name}: $u was skipped by its condition: nothing to prove"; exit 0; fi
+    started=$(show InactiveExitTimestampMonotonic); main=$(show ExecMainStartTimestampMonotonic)
+    if [ "''${main:-0}" -lt "''${started:-0}" ]; then echo "backup-proof ${name}: $u did not run its main process (ExecCondition): nothing to prove"; exit 0; fi
+    start=$(date -d "$(show InactiveExitTimestamp)" +%s) || { echo "backup-proof ${name}: no start time of $u" >&2; exit 1; }
+    ${e.proof} "$start" || { echo "backup-proof ${name}: FAILED: the destination does not hold the run of $u started at $(date -u -d "@$start" +%FT%TZ)" >&2; exit 1; }
+    date +%s >${stateDir}/.${name}.tmp && mv -f ${stateDir}/.${name}.tmp ${stateDir}/${name}
+    echo "backup-proof ${name}: the run of $u started at $(date -u -d "@$start" +%FT%TZ) arrived"
+  '';
+in
+{
+  # the derived rows go into nixbackup.monitor's targets (inert unless the host enables the monitor)
+  imports = [ ./monitor.nix ];
+
+  options.nixbackup.backups = lib.mkOption {
+    default = { };
+    description = "Every backup job with its arrival proof (see modules/backups.nix). The nixbackup modules register their own jobs here.";
+    type = lib.types.attrsOf (lib.types.submodule {
+      options = {
+        unit = lib.mkOption { type = lib.types.str; description = "The job's systemd service (without .service)."; };
+        proof = lib.mkOption {
+          type = lib.types.path;
+          description = ''
+            An executable run as `<proof> <epoch of the run's start>` after every successful run: exit 0 if and only if the DESTINATION holds
+            THIS run's data (the run's snapshot, listing or checksum set, read with the destination's own tools), never "something recent".
+          '';
+        };
+        runMinutes = lib.mkOption {
+          type = lib.types.ints.positive;
+          description = "The measured duration of one run (from the job's journal), part of the derived deadline.";
+        };
+        schedule = lib.mkOption {
+          type = lib.types.nullOr (lib.types.either lib.types.str (lib.types.listOf lib.types.str));
+          default = null;
+          description = "OnCalendar of what bounds a job WITHOUT a timer of its own (an event-started job); `boundBy` says which event. Null: the job's own timer.";
+        };
+        boundBy = lib.mkOption { type = lib.types.nullOr lib.types.str; default = null; description = "The event that starts a job without a timer (with `schedule`)."; };
+        monitor = lib.mkOption { type = lib.types.bool; default = true; description = "Add the stampfile row proof-<id> to nixbackup.monitor (when that is enabled on this host)."; };
+      };
+    });
+  };
+
+  config = lib.mkMerge [
+    (lib.mkIf (cfg != { }) {
+      assertions = lib.concatLists (lib.mapAttrsToList
+        (name: e: [
+          { assertion = config.systemd.services ? ${e.unit}; message = "nixbackup.backups.${name}: the unit ${e.unit} does not exist"; }
+          { assertion = (e.schedule == null) == (e.boundBy == null); message = "nixbackup.backups.${name}: `schedule` and `boundBy` go together (the schedule that bounds an event-started job, and its event)"; }
+          { assertion = e.schedule != null || timerOf name e != null; message = "nixbackup.backups.${name}: the unit ${e.unit} has no timer; name the schedule and the event that bound it (`schedule`, `boundBy`)"; }
+          # forces the derivation on every host, monitored or not: an underivable calendar fails here, not first on the monitoring host
+          { assertion = (e.schedule == null && timerOf name e == null) || deadlineHours name e > 0; message = "nixbackup.backups.${name}: no deadline"; }
+        ])
+        cfg);
+      systemd.tmpfiles.rules = [ "d ${stateDir} 0755 root root -" ];
+      systemd.services = lib.mkMerge (lib.mapAttrsToList
+        (name: e: {
+          ${e.unit}.unitConfig.OnSuccess = [ "backup-proof-${name}.service" ];
+          "backup-proof-${name}" = {
+            description = "Arrival proof of ${e.unit}: its destination holds this run";
+            path = [ pkgs.coreutils pkgs.systemd ];
+            serviceConfig = { Type = "oneshot"; ExecStart = proofUnit name e; };
+          };
+        })
+        cfg);
+      nixbackup.monitor.targets = lib.mkIf config.nixbackup.monitor.enable (lib.mapAttrs'
+        (name: e: lib.nameValuePair "proof-${name}" { kind = "stampfile"; paths = [ "${stateDir}/${name}" ]; maxAgeHours = deadlineHours name e; })
+        (lib.filterAttrs (_: e: e.monitor) cfg));
+    })
+  ];
+}

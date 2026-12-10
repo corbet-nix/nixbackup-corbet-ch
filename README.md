@@ -18,7 +18,7 @@ takes this one as an input; its only flake input is `nixpkgs`. See
 
 | output | contents |
 |---|---|
-| `nixosModules` | `destinations`, `autobootstrap`, `monitor`, `btrbkPush`, `localSnapshots`, `btrbkPull`, `filesPull`, `rcloneCopy`, `appReceiver`, `zvolPush`, `mailExport` |
+| `nixosModules` | `destinations`, `autobootstrap`, `monitor`, `btrbkPush`, `localSnapshots`, `btrbkPull`, `filesPull`, `rcloneCopy`, `appReceiver`, `zvolPush`, `mailExport`, `backups` |
 | `systemManagerModules` | `snapperBackup` (system-manager only; no `nixosModules` export) |
 | `lib` | `tree`, `appBackups`, `appBackupImage` |
 | `checks` | the checks listed under [Checks and tests](#checks-and-tests), for `x86_64-linux` and `aarch64-linux` |
@@ -321,6 +321,30 @@ Each `nixbackup.appReceiver.streams.senders.<name>`:
 | `...address` | string | required (no default) | The one address the sender's key is accepted from. |
 | `...key` | string | required (no default) | The sender's public key. |
 
+### `nixbackup.backups` — `modules/backups.nix`
+
+The arrival proof of every backup job: a backup counts only when its destination
+proves that this run's data arrived. Each entry names the job's unit and a proof,
+an executable run as `<proof> <epoch of the run's start>` that reads the
+destination with the destination's own tools. For every entry the module adds
+`backup-proof-<id>.service` (started by the job's `OnSuccess=`; it fails when the
+proof fails and, on a pass, writes `/var/lib/nixbackup/proofs/<id>`) and, when
+`nixbackup.monitor` is enabled, a stampfile target `proof-<id>` whose deadline is
+derived from the job's timer: its period plus `runMinutes`, in whole hours, plus
+one. The nixbackup modules register their own jobs; the flake check
+`backup-proofs` proves that every unit they create is registered, and that a
+declaration without a proof, without a bounding schedule or with an underivable
+calendar does not evaluate.
+
+| option | type | default | purpose |
+|---|---|---|---|
+| `...unit` | string | required (no default) | The job's systemd service. |
+| `...proof` | path | required (no default) | The destination-side proof of this run. |
+| `...runMinutes` | positive int | required (no default) | Measured duration of one run. |
+| `...schedule` | null or calendar string(s) | `null` | For a job without a timer: the schedule that bounds it. |
+| `...boundBy` | null or string | `null` | For a job without a timer: the event that starts it. |
+| `...monitor` | bool | `true` | Add the `proof-<id>` row to `nixbackup.monitor`. |
+
 ### `nixbackup.zvolPush` — `modules/zvol-push.nix`
 
 The sender side of `lib.appBackups` streams: one znapzend round per night,
@@ -341,6 +365,11 @@ by `ConditionPathIsMountPoint` on the stream's mountpoint.
 | `nixbackup.zvolPush.sourcePlan` | string | required (no default) | znapzend retention on the source. |
 | `nixbackup.zvolPush.destinationPlan` | string | required (no default) | znapzend retention on the receiver. |
 | `nixbackup.zvolPush.onCalendar` | string | required (no default) | When the nightly round runs. |
+| `nixbackup.zvolPush.runMinutes` | positive int | required (no default) | Measured duration of the longest round, for the derived deadline of the arrival proofs. |
+
+Every stream is registered in `nixbackup.backups` as `zvol-push-<name>`: after a
+successful round, `backup-proof-zvol-push-<name>` finds the round's snapshot and
+asks the receiver for `<destinationRoot>/<name>@<snapshot>`.
 
 Each `nixbackup.zvolPush.streams.<name>`:
 

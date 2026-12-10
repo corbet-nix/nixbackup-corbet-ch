@@ -16,8 +16,9 @@
 #   2. find this round's snapshot (the newest of the dataset in znapzend's name format, created at or after that time; none = the
 #      freeze or the snapshot failed: the unit fails);
 #   3. no destination yet: the first round sends that snapshot in full (`zfs send -w <snap> | ssh <alias> zfs recv -u <dst>`), which
-#      creates the volume under the node's subtree (the receiver's parent exists, its `zfs allow` grants create and receive);
-#   4. the unit fails unless <dst>@<that snapshot> exists on the receiver: a unit that succeeds means the snapshot arrived.
+#      creates the volume under the node's subtree (the receiver's parent exists, its `zfs allow` grants create and receive).
+# The ARRIVAL is proven by the stream's entry in nixbackup.backups (modules/backups.nix, unit backup-proof-zvol-push-<name>): after a
+# successful round it finds the round's snapshot again and asks the receiver, over the same forced command, for <dst>@<that snapshot>.
 # A clean round thaws in post_znap_cmd, so the ExecStopPost thaw finds nothing frozen; it stays quiet on exactly that answer
 # (EINVAL, "not frozen") and reports any other one.
 # znapzend does the snapshot, the incremental send and both retentions; this module adds the freeze, the primary-only condition and the
@@ -50,14 +51,23 @@ let
     [ -n "$snap" ] || { echo "zvol-push ${name}: $ds has no znapzend snapshot" >&2; exit 1; }
     created=$(zfs get -Hp -o value creation "$snap")
     [ "$created" -ge "$start" ] || { echo "zvol-push ${name}: no snapshot this round (the newest, $snap, is older; znapzend exit $zrc)" >&2; exit 1; }
-    tag=''${snap#*@}
     if ! ssh "$alias" zfs list -H -o name "$dst" >/dev/null 2>&1; then
       echo "zvol-push ${name}: $alias:$dst does not exist: first round, sending $snap in full"
       zfs send -w "$snap" | ssh "$alias" zfs recv -u "$dst" || { echo "zvol-push ${name}: the full send of $snap failed" >&2; exit 1; }
     fi
-    ssh "$alias" zfs list -H -o name -t snapshot "$dst@$tag" >/dev/null || { echo "zvol-push ${name}: $alias:$dst@$tag did not arrive (znapzend exit $zrc)" >&2; exit 1; }
-    [ "$zrc" = 0 ] || { echo "zvol-push ${name}: $dst@$tag arrived, but znapzend exited $zrc" >&2; exit 1; }
-    echo "zvol-push ${name}: $alias:$dst@$tag arrived"
+    [ "$zrc" = 0 ] || { echo "zvol-push ${name}: znapzend exited $zrc" >&2; exit 1; }
+    echo "zvol-push ${name}: $snap sent to $alias:$dst (the arrival is proven by backup-proof-zvol-push-${name})"
+  '';
+  # nixbackup.backups proof: `<proof> <start epoch>`: the round's snapshot (created since the start) is on the receiver
+  proof = name: s: pkgs.writeShellScript "zvol-push-${name}-proof" ''
+    set -uo pipefail
+    export PATH=${lib.makeBinPath [ zfs pkgs.openssh pkgs.coreutils pkgs.gnugrep ]}
+    ds=${lib.escapeShellArg s.dataset}
+    dst=${lib.escapeShellArg "${cfg.destinationRoot}/${name}"}
+    snap=$(zfs list -H -o name -t snapshot -s creation -d 1 "$ds" | grep -E '${snapPattern}' | tail -n 1)
+    [ -n "$snap" ] && [ "$(zfs get -Hp -o value creation "$snap")" -ge "$1" ] || { echo "zvol-push ${name}: no snapshot of $ds since the run's start" >&2; exit 1; }
+    ssh ${lib.escapeShellArg cfg.hostAlias} zfs list -H -o name -t snapshot "$dst@''${snap#*@}" >/dev/null \
+      || { echo "zvol-push ${name}: the receiver holds no $dst@''${snap#*@}" >&2; exit 1; }
   '';
   thaw = name: s: pkgs.writeShellScript "zvol-push-${name}-thaw" ''
     out=$(${fsfreeze} --unfreeze ${lib.escapeShellArg s.mountpoint} 2>&1)
@@ -107,9 +117,20 @@ in
     sourcePlan = lib.mkOption { type = lib.types.str; example = "1weeks=>1days"; description = "znapzend retention on the node (canonical units)."; };
     destinationPlan = lib.mkOption { type = lib.types.str; example = "30days=>1days,1years=>1months"; description = "znapzend retention on the receiver (canonical units)."; };
     onCalendar = lib.mkOption { type = lib.types.str; example = "*-*-* 02:00:00 Europe/Zurich"; description = "When the nightly round runs."; };
+    runMinutes = lib.mkOption {
+      type = lib.types.ints.positive;
+      description = "The measured duration of the longest round (a first full send), for the derived freshness deadline of the arrival proofs (nixbackup.backups).";
+    };
   };
 
+  imports = [ ./backups.nix ];
+
   config = lib.mkIf cfg.enable {
+    # every stream is a backup job with an arrival proof (modules/backups.nix)
+    nixbackup.backups = lib.mapAttrs'
+      (name: s: lib.nameValuePair "zvol-push-${name}" { unit = "zvol-push-${name}"; proof = proof name s; inherit (cfg) runMinutes; })
+      cfg.streams;
+
     # NixOS's /etc/ssh/ssh_config includes no ssh_config.d/*.conf, so the alias goes into ssh_config itself (a snippet there was never read:
     # every round failed with "Could not resolve hostname", 2026-12-09).
     programs.ssh.extraConfig = ''

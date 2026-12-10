@@ -229,6 +229,7 @@ in
     sourcePlan = "1weeks=>1days";
     destinationPlan = "30days=>1days,1years=>1months";
     onCalendar = "*-*-* 02:00:00";
+    runMinutes = 5;
   };
 
   # A readable copy of an rclone-crypt bucket: decrypted into a dataset, only ever adding or updating, verified, watched.

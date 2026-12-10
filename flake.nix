@@ -77,6 +77,10 @@
         # (one znapzend round per night, only on the node that has it mounted).
         zvolPush = ./modules/zvol-push.nix;
 
+        # nixbackup.backups: the arrival proof of every backup job (a proof unit per job, started on its success, and a monitor row
+        # with a deadline derived from the job's timer); the modules above register their own jobs.
+        backups = ./modules/backups.nix;
+
         # nixbackup.mailExport: a portable export of a mail server (IMAP to
         # Maildir with mbsync, CalDAV/CardDAV to .ics/.vcf with vdirsyncer):
         # daily changes plus one independent full copy per month, proven by
@@ -718,6 +722,56 @@
             ) "a bucket with both slot and store, a store bucket without its key, or an unknown store is refused";
             assert lib.assertMsg (!(g.source.files ? declared-app)) "a declared app generates nothing";
             pkgs.writeText "nixbackup-check-appbackups-lib" "all assertions held\n";
+
+          # The arrival proofs (modules/backups.nix): every unit the nixbackup modules create is a registered backup job, a proof unit, or
+          # named here as no backup job; and a declaration without a proof, without a bounding schedule or with an underivable calendar
+          # does not evaluate (the negative cases), while a complete one does (the control).
+          backup-proofs =
+            let
+              names = c: builtins.attrNames c.config.systemd.services;
+              bare = lib.nixosSystem { inherit system; modules = [ bareStubs ]; };
+              notJobs = {
+                app-backups-layout = "creates the copies' datasets and the stream parents (no data moves)";
+                "app-backups-seed@" = "one-off seed of a bucket copy from local trees; its pull is the job";
+                nixbackup-autobootstrap = "seeds missing znapzend destinations for the jobs that own them";
+                nixbackup-destinations = "re-asserts receive-destination properties";
+                nixbackup-monitor = "the monitor itself (reads the stamps)";
+                nixbackup-snapper-backup-reapply = "re-applies snapper's configuration";
+                nixbackup-local-snapshots = "snapshots in place on the source; the copy is btrbkPull's job";
+              };
+              # the existing kinds, registered in the next step of the rule (their proofs exist per module today)
+              pending = {
+                app-backups-verify = "srv's verdicts of files, buckets and streams";
+                btrbk-nixbackup = "btrbkPush";
+                nixbackup-btrbk-pull = "btrbkPull (received_uuid + readonly)";
+                nixbackup-mail-export-daily = "mailExport (stamp after every account)";
+                nixbackup-mail-export-full = "mailExport, the monthly full copy";
+                nixbackup-rclone-copy-media = "rcloneCopy (the copy proven against the bucket)";
+              };
+              unregistered = h:
+                let reg = map (e: e.unit) (lib.attrValues h.config.nixbackup.backups); in
+                lib.filter (u: !(lib.elem u reg) && !(lib.hasPrefix "backup-proof-" u) && !(notJobs ? ${u}) && !(pending ? ${u}))
+                  (lib.subtractLists (names bare) (names h));
+              withStray = lib.nixosSystem {
+                inherit system;
+                modules = lib.attrValues self.nixosModules ++ [ ./modules/snapper-backup.nix ./examples/host/configuration.nix
+                  { systemd.services.nixbackup-stray.script = "true"; } ];
+              };
+              evaluates = m: (builtins.tryEval (builtins.seq (builtins.unsafeDiscardStringContext
+                (lib.nixosSystem { inherit system; modules = [ self.nixosModules.zvolPush bareStubs m ]; }).config.system.build.toplevel.drvPath) true)).success;
+              proof = pkgs.writeShellScript "proof" "true";
+              job = extra: { systemd.services.j = { script = "true"; } // extra; };
+            in
+            assert unregistered host == [ ] || throw "backup-proofs: units of the nixbackup modules that are not registered in nixbackup.backups: ${toString (unregistered host)}";
+            assert unregistered withStray == [ "nixbackup-stray" ] || throw "backup-proofs: an unregistered unit went unnoticed";
+            assert host.config.systemd.services.zvol-push-notes-db.unitConfig.OnSuccess == [ "backup-proof-zvol-push-notes-db.service" ];
+            assert host.config.nixbackup.monitor.targets.proof-zvol-push-notes-db.maxAgeHours == 26; # a daily timer + 5 min -> 25 h, + 1
+            assert evaluates (job { startAt = "*-*-* 02:00:00 Europe/Zurich"; } // { nixbackup.backups.j = { unit = "j"; inherit proof; runMinutes = 1; }; });
+            assert !evaluates (job { startAt = "daily"; } // { nixbackup.backups.j = { unit = "j"; runMinutes = 1; }; });
+            assert !evaluates (job { } // { nixbackup.backups.j = { unit = "j"; inherit proof; runMinutes = 1; }; });
+            assert !evaluates (job { startAt = "*-*-01 02:00:00"; } // { nixbackup.backups.j = { unit = "j"; inherit proof; runMinutes = 1; }; });
+            assert evaluates (job { } // { nixbackup.backups.j = { unit = "j"; inherit proof; runMinutes = 1; schedule = "daily"; boundBy = "the arrival of a set"; }; });
+            pkgs.writeText "nixbackup-backup-proofs" "ok";
 
           destinations-enforce-invariants = assertScript "destinations" units.nixbackup-destinations.script [
             {
