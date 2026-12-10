@@ -278,6 +278,9 @@ in
     };
 
     systemd.services.app-backups-verify = {
+      # started by every arrival: a night's burst of arrivals must never hit the start rate limit (start-limit-hit left a set
+      # unverified on 2026-12-10); the loop of verify.sh picks up what arrives while it runs
+      unitConfig.StartLimitIntervalSec = 0;
       description = "Verify the arrived per-app backups (idle priority: never takes performance from the host's own work)";
       restartIfChanged = false;
       stopIfChanged = false;

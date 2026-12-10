@@ -62,7 +62,9 @@ verify_files() { # id dir into...
   done
   while IFS=$'\t' read -r db _ _; do
     [ -n "$db" ] || continue
-    r=$(sqlite3 -readonly "$dir/data/$db" 'PRAGMA integrity_check' 2>&1) || true
+    # immutable: the copy is read as a plain file; a WAL-mode database opened normally (even read-only) leaves -wal/-shm beside it,
+    # which the next push's excludes never remove and the next count sees (cv-manager failed so, 2026-12-10)
+    r=$(sqlite3 -readonly "file:$dir/data/$db?immutable=1" 'PRAGMA integrity_check' 2>&1) || true
     [ "$r" = ok ] || why+="$db: integrity_check: $r; "
   done <"$dir/meta/sqlite.tsv"
   if [ -z "$why" ]; then pass "$id"; else fail "$id" "$why"; fi
