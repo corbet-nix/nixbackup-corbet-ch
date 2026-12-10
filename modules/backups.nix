@@ -124,6 +124,13 @@ in
   # the derived rows go into nixbackup.monitor's targets (inert unless the host enables the monitor)
   imports = [ ./monitor.nix ];
 
+  options.nixbackup.proofLimits = lib.mkOption {
+    type = lib.types.attrsOf lib.types.attrs;
+    readOnly = true;
+    description = "Derived, per entry of nixbackup.backups: { unit; periodSeconds; runSeconds; } (the schedule's period and the declared run time, the limit before a run was measured), for the receiving side's rules.";
+    default = lib.mapAttrs (name: e: { inherit (e) unit; periodSeconds = periodHours name e * 3600; runSeconds = e.runMinutes * 60; }) cfg;
+  };
+
   options.nixbackup.textfileDir = lib.mkOption {
     type = lib.types.nullOr lib.types.str;
     default = null;
