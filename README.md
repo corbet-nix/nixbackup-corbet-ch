@@ -87,6 +87,9 @@ Each result is `POST <pushUrl>/<group>_<name><pushUrlSuffix>?success=<true|false
 | `...kind` | enum: `btrfs-received`, `btrfs-mtime`, `zfs-leaves`, `stampfile`, `zfs-dynamic` | required (no default) | How freshness is derived from the artifact. |
 | `...paths` | list of string | `[ ]` | Filesystem paths or ZFS datasets to evaluate; unused for `zfs-dynamic`. |
 | `...maxAgeHours` | int | `0` | Age in hours above which the target fails; for `zfs-dynamic` only a fallback when `cadence` is unset. |
+| `...runtimeFile` | null or string | `null` | `stampfile` only: a file with the job's measured run time in seconds; the limit becomes `maxAgeHours` plus it, compared in seconds. |
+| `...runtimeDefaultSeconds` | unsigned int | `0` | `stampfile` with `runtimeFile`: the run time assumed until the file exists. |
+| `...pendingSince` | null or string | `null` | `stampfile` only: a file whose time is the target's registration; a missing stamp is pending (healthy, with the reason) until one limit has passed since then. |
 | `...excludePatterns` | list of string | `[ ]` | `zfs-dynamic` only: prefixes excluded from the structural diff and freshness scan on both sides. |
 | `...retainedDestinationPatterns` | list of string | `[ ]` | `zfs-dynamic` only: destination prefixes accepted as deliberately retained after their source disappeared. |
 | `...enabledProperty` | string | `"org.nixbackup:enabled"` | `zfs-dynamic` only: plan-root property, kept in sync with `autobootstrap`. |
