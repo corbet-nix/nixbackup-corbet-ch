@@ -360,6 +360,7 @@ calendar does not evaluate.
 | `...runMinutes` | positive int | required (no default) | Run time assumed until the proof unit has measured one. |
 | `...schedule` | null or calendar string(s) | `null` | For a job without a timer: the schedule that bounds it. |
 | `...boundBy` | null or string | `null` | For a job without a timer: the event that starts it. |
+| `...every` | null or positive int | `null` | A continuous job (a sync daemon): the proof runs on its own timer every so many seconds; exit 0 in sync, 1 catching up, else a failure; the limit's run-time part is the longest measured catch-up. |
 | `...proofService` | attrs | `{ }` | Merged into `backup-proof-<id>.service`: the job's own identity and credential source for a proof that needs them (the proof runs as the unit's user; the bookkeeping stays root's). |
 | `...monitor` | bool | `true` | Add the `proof-<id>` row to `nixbackup.monitor`. |
 

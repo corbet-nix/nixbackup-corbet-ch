@@ -70,6 +70,8 @@ let
       c = if e.schedule != null then e.schedule else if t == null then null else t.timerConfig.OnCalendar or null;
     in
     if c == null then [ ] else lib.toList c;
+  # a continuous job (a sync daemon) is proven every `every` seconds by a timer of the proof unit; any other job by its runs
+  periodSeconds = name: e: if e.every != null then e.every else periodHours name e * 3600;
   periodHours = name: e:
     let ps = map (periodOf name) (calendarsOf name e); in
     if ps == [ ] then throw "nixbackup.backups.${name}: the unit ${e.unit} has no timer with an OnCalendar; name the schedule that bounds it (`schedule`, `boundBy`)"
@@ -88,7 +90,7 @@ let
       rt=$(cat ${stateDir}/.${name}.runtime 2>/dev/null | tr -dc 0-9)
       {
         echo "# TYPE corbet_backup_proof_deadline_seconds gauge"
-        echo "corbet_backup_proof_deadline_seconds{backup=\"${name}\",unit=\"${e.unit}\"} $(( ${toString (periodHours name e)} * 3600 + ''${rt:-${toString (e.runMinutes * 60)}} ))"
+        echo "corbet_backup_proof_deadline_seconds{backup=\"${name}\",unit=\"${e.unit}\"} $(( ${toString (periodSeconds name e)} + ''${rt:-${toString (e.runMinutes * 60)}} ))"
         if [ -n "$last" ]; then
           echo "# TYPE corbet_backup_proof_last_success_timestamp_seconds gauge"
           echo "corbet_backup_proof_last_success_timestamp_seconds{backup=\"${name}\",unit=\"${e.unit}\"} $last"
@@ -113,6 +115,7 @@ let
     u=${lib.escapeShellArg e.unit}
     show() { systemctl show -P "$1" "$u"; }
     rm -f ${startFile name}
+    ${lib.optionalString (e.every != null) ''date +%s > ${startFile name}; exit 0  # continuous: every round is proven as of now''}
     if [ "$(show ConditionResult)" = no ]; then echo "backup-proof ${name}: $u was skipped by its condition: nothing to prove"; exit 1; fi
     started=$(show InactiveExitTimestampMonotonic); main=$(show ExecMainStartTimestampMonotonic)
     if [ "''${main:-0}" -lt "''${started:-0}" ]; then echo "backup-proof ${name}: $u did not run its main process (ExecCondition): nothing to prove"; exit 1; fi
@@ -121,7 +124,9 @@ let
   '';
   proofRun = name: e: pkgs.writeShellScript "backup-proof-${name}-run" ''
     start=$(cat ${startFile name})
-    ${e.proof} "$start" || { echo "backup-proof ${name}: FAILED: the destination does not hold the run of ${e.unit} started at $(date -u -d "@$start" +%FT%TZ)" >&2; exit 1; }
+    ${e.proof} "$start"; rc=$?
+    ${if e.every == null then ''[ "$rc" = 0 ] || { echo "backup-proof ${name}: FAILED: the destination does not hold the run of ${e.unit} started at $(date -u -d "@$start" +%FT%TZ)" >&2; exit 1; }''
+      else ''[ "$rc" -le 1 ] || echo "backup-proof ${name}: FAILED: the destination's state could not be read (status $rc)" >&2; exit "$rc"''}
   '';
   proofPost = name: e: pkgs.writeShellScript "backup-proof-${name}-post" ''
     set -uo pipefail
@@ -130,9 +135,18 @@ let
     start=$(cat ${startFile name}); rm -f ${startFile name}
     if [ "''${SERVICE_RESULT:-}" != success ]; then readings fail; exit 0; fi
     now=$(date +%s)
+    ${if e.every == null then ''
     # the measured run (start to proof), the last 14 kept; the longest is the run-time part of the limit
     { tail -n 13 ${stateDir}/.${name}.runs 2>/dev/null; echo $(( now - start )); } >${stateDir}/.${name}.runs.tmp && mv -f ${stateDir}/.${name}.runs.tmp ${stateDir}/.${name}.runs
-    sort -n ${stateDir}/.${name}.runs | tail -n 1 >${stateDir}/.${name}.runtime.tmp && mv -f ${stateDir}/.${name}.runtime.tmp ${stateDir}/.${name}.runtime
+    '' else ''
+    # continuous: exit 1 = still catching up (since the first such round); in sync again = one catch-up measured, the last 14 kept
+    if [ "''${EXIT_STATUS:-0}" = 1 ]; then [ -e ${stateDir}/.${name}.since ] || echo "$now" > ${stateDir}/.${name}.since; echo "backup-proof ${name}: catching up"; exit 0; fi
+    if [ -e ${stateDir}/.${name}.since ]; then
+      { tail -n 13 ${stateDir}/.${name}.runs 2>/dev/null; echo $(( now - $(cat ${stateDir}/.${name}.since) )); } >${stateDir}/.${name}.runs.tmp && mv -f ${stateDir}/.${name}.runs.tmp ${stateDir}/.${name}.runs
+      rm -f ${stateDir}/.${name}.since
+    fi
+    ''}
+    [ -s ${stateDir}/.${name}.runs ] && sort -n ${stateDir}/.${name}.runs | tail -n 1 >${stateDir}/.${name}.runtime.tmp && mv -f ${stateDir}/.${name}.runtime.tmp ${stateDir}/.${name}.runtime
     echo "$now" >${stateDir}/.${name}.tmp && mv -f ${stateDir}/.${name}.tmp ${stateDir}/${name}
     readings pass
     echo "backup-proof ${name}: the run of ${e.unit} started at $(date -u -d "@$start" +%FT%TZ) arrived"
@@ -146,7 +160,7 @@ in
     type = lib.types.attrsOf lib.types.attrs;
     readOnly = true;
     description = "Derived, per entry of nixbackup.backups: { unit; periodSeconds; runSeconds; } (the schedule's period and the declared run time, the limit before a run was measured), for the receiving side's rules.";
-    default = lib.mapAttrs (name: e: { inherit (e) unit; periodSeconds = periodHours name e * 3600; runSeconds = e.runMinutes * 60; }) cfg;
+    default = lib.mapAttrs (name: e: { inherit (e) unit; periodSeconds = periodSeconds name e; runSeconds = e.runMinutes * 60; }) cfg;
   };
 
   options.nixbackup.textfileDir = lib.mkOption {
@@ -184,6 +198,16 @@ in
           description = "OnCalendar of what bounds a job WITHOUT a timer of its own (an event-started job); `boundBy` says which event. Null: the job's own timer.";
         };
         boundBy = lib.mkOption { type = lib.types.nullOr lib.types.str; default = null; description = "The event that starts a job without a timer (with `schedule`)."; };
+        every = lib.mkOption {
+          type = lib.types.nullOr lib.types.ints.positive;
+          default = null;
+          description = ''
+            For a CONTINUOUS job (a sync daemon, no runs to follow): the proof unit runs on its own timer every this many seconds (derive it
+            from the interval the job itself declares). Its proof exits 0 when the destination is in sync (a pass, its time recorded), 1 when
+            it is not yet (catching up: neither pass nor failure), anything else on an error (a failure). The run-time part of the limit is
+            then the longest measured catch-up (out of sync until in sync again), `runMinutes` until one was measured.
+          '';
+        };
         proofService = lib.mkOption {
           type = lib.types.attrs;
           default = { };
@@ -204,28 +228,34 @@ in
         (name: e: [
           { assertion = config.systemd.services ? ${e.unit}; message = "nixbackup.backups.${name}: the unit ${e.unit} does not exist"; }
           { assertion = (e.schedule == null) == (e.boundBy == null); message = "nixbackup.backups.${name}: `schedule` and `boundBy` go together (the schedule that bounds an event-started job, and its event)"; }
-          { assertion = e.schedule != null || timerOf name e != null; message = "nixbackup.backups.${name}: the unit ${e.unit} has no timer; name the schedule and the event that bound it (`schedule`, `boundBy`)"; }
+          { assertion = e.every != null || e.schedule != null || timerOf name e != null; message = "nixbackup.backups.${name}: the unit ${e.unit} has no timer; name the schedule and the event that bound it (`schedule`, `boundBy`)"; }
           # forces the derivation on every host, monitored or not: an underivable calendar fails here, not first on the monitoring host
-          { assertion = (e.schedule == null && timerOf name e == null) || periodHours name e > 0; message = "nixbackup.backups.${name}: no period"; }
+          { assertion = e.every != null || (e.schedule == null && timerOf name e == null) || periodHours name e > 0; message = "nixbackup.backups.${name}: no period"; }
         ])
         cfg);
       # `f` creates each registration marker once: its time is when the registration became active (the clock of "pending")
       systemd.tmpfiles.rules = [ "d ${stateDir} 0755 root root -" ] ++ map (name: "f ${stateDir}/.${name}.registered 0644 root root -") (lib.attrNames cfg);
       systemd.services = lib.mkMerge (lib.mapAttrsToList
         (name: e: {
-          ${e.unit}.unitConfig.OnSuccess = [ "backup-proof-${name}.service" ];
+          ${e.unit}.unitConfig.OnSuccess = lib.mkIf (e.every == null) [ "backup-proof-${name}.service" ];
           "backup-proof-${name}" = lib.recursiveUpdate {
             description = "Arrival proof of ${e.unit}: its destination holds this run";
             path = [ pkgs.coreutils pkgs.systemd ];
-            serviceConfig = { Type = "oneshot"; ExecCondition = "+${proofCond name e}"; ExecStart = proofRun name e; ExecStopPost = "+${proofPost name e}"; };
+            serviceConfig = { Type = "oneshot"; ExecCondition = "+${proofCond name e}"; ExecStart = proofRun name e; ExecStopPost = "+${proofPost name e}"; }
+              // lib.optionalAttrs (e.every != null) { SuccessExitStatus = "1"; };
           } e.proofService;
         })
         cfg);
+      # a continuous job's proof runs on its own timer
+      systemd.timers = lib.mapAttrs' (name: e: lib.nameValuePair "backup-proof-${name}" {
+        wantedBy = [ "timers.target" ];
+        timerConfig = { OnBootSec = toString e.every; OnUnitActiveSec = toString e.every; };
+      }) (lib.filterAttrs (_: e: e.every != null) cfg);
       nixbackup.monitor.targets = lib.mkIf config.nixbackup.monitor.enable (lib.mapAttrs'
         (name: e: lib.nameValuePair "proof-${name}" {
           kind = "stampfile";
           paths = [ "${stateDir}/${name}" ];
-          maxAgeHours = periodHours name e;
+          maxAgeHours = (periodSeconds name e + 3599) / 3600;
           runtimeFile = "${stateDir}/.${name}.runtime";
           runtimeDefaultSeconds = e.runMinutes * 60;
           pendingSince = "${stateDir}/.${name}.registered";

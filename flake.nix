@@ -768,6 +768,11 @@
             assert evaluates (job { startAt = "*-*-01 02:00:00"; } // { nixbackup.backups.j = { unit = "j"; inherit proof; runMinutes = 1; }; });
             assert !evaluates (job { startAt = "quarterly"; } // { nixbackup.backups.j = { unit = "j"; inherit proof; runMinutes = 1; }; });
             assert evaluates (job { } // { nixbackup.backups.j = { unit = "j"; inherit proof; runMinutes = 1; schedule = "daily"; boundBy = "the arrival of a set"; }; });
+            # a continuous job: no timer of its own, the proof unit's timer every `every` seconds, no OnSuccess
+            assert (let c = (lib.nixosSystem { inherit system; modules = [ self.nixosModules.backups bareStubs
+                (job { } // { nixbackup.backups.j = { unit = "j"; inherit proof; runMinutes = 1; every = 3600; }; }) ]; }).config; in
+              c.systemd.timers.backup-proof-j.timerConfig.OnUnitActiveSec == "3600" && !(c.systemd.services.j.unitConfig ? OnSuccess)
+              && c.systemd.services.backup-proof-j.serviceConfig.SuccessExitStatus == "1");
             pkgs.writeText "nixbackup-backup-proofs" "ok";
 
           destinations-enforce-invariants = assertScript "destinations" units.nixbackup-destinations.script [
