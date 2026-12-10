@@ -179,6 +179,7 @@ in
     accounts = {
       alice = { };
       team = { dav = false; };
+      bob = { mail = false; directory = "robert"; }; # calendars and contacts only, in its own folder name
     };
   };
 
