@@ -336,7 +336,13 @@ proof fails and, on a pass, writes `/var/lib/nixbackup/proofs/<id>`) and, when
 derived: the period of the job's timer plus the run time the system measured (the
 longest of the last 14 passes, kept by the proof unit; `runMinutes` only until the
 first pass). A new registration is pending, not red, until one limit has passed
-since it became active. The nixbackup modules register their own jobs; the flake check
+since it became active. Registered by the modules themselves: `zvolPush` (the
+round's snapshot on the receiver), `filesPull` (the destination against the sums
+the run verified), `rcloneCopy` (this run's verdict and the copy's counts),
+`mailExport` (this run's stamp and every account's copy), `appReceiver` (every set
+that arrived before the run has a `verified` verdict; new option `arrivalSchedule`,
+the senders' schedule that bounds it) and `btrbkPull` (a completed receive of this
+run). `btrbkPush` has no proof yet. The nixbackup modules register their own jobs; the flake check
 `backup-proofs` proves that every unit they create is registered, and that a
 declaration without a proof, without a bounding schedule or with an underivable
 calendar does not evaluate.
