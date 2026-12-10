@@ -112,6 +112,18 @@ in
   options.nixbackup.appReceiver = {
     enable = lib.mkEnableOption "the receiver of nixbackup's per-app backups (lib.appBackups): datasets, forced-command doors, idle-priority verification";
 
+    arrivalSchedule = lib.mkOption {
+      type = lib.types.str;
+      example = "*-*-* 02:00:00 Europe/Zurich";
+      description = "OnCalendar of the senders' nightly runs: the verification is started by their arrivals, so this schedule bounds it (nixbackup.backups).";
+    };
+
+    verifyRunMinutes = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 60;
+      description = "The run time assumed for the verification's arrival-proof limit until a run has been measured.";
+    };
+
     stateDir = lib.mkOption {
       type = lib.types.str;
       default = "/var/lib/app-backups";
@@ -175,7 +187,34 @@ in
     };
   };
 
+  imports = [ ./backups.nix ];
+
   config = lib.mkIf cfg.enable {
+    # The verification is itself the destination's proof of every arrival; its entry proves that the run judged every set that had
+    # arrived before it started: for every arrival stamp older than the run, a verdict `verified` at least as new, and no newer `failed`.
+    nixbackup.backups.app-backups-verify = {
+      unit = "app-backups-verify";
+      runMinutes = cfg.verifyRunMinutes;
+      schedule = cfg.arrivalSchedule;
+      boundBy = "the arrival of a set (the senders' nightly pushes and pulls write arrived/<id>)";
+      proof = pkgs.writeShellScript "app-backups-verify-proof" ''
+        set -uo pipefail
+        export PATH=${lib.makeBinPath [ pkgs.coreutils ]}
+        st=${lib.escapeShellArg cfg.stateDir} bad=0
+        ids=" ${lib.concatMapStringsSep " " (i: i.id) cfg.verifyItems} "
+        for a in "$st"/arrived/*; do
+          [ -f "$a" ] || continue
+          [ "$(stat -c %Y "$a")" -lt "$1" ] || continue
+          id=$(basename "$a"); id=''${id%%@*}
+          case "$ids" in *" $id "*) ;; *) continue ;; esac  # declared items only
+          v=$st/verified/$id f=$st/failed/$id
+          if [ ! -e "$v" ] || [ "$v" -ot "$a" ]; then echo "app-backups-verify: $id arrived ($(basename "$a")) without a verdict 'verified' since" >&2; bad=1
+          elif [ -e "$f" ] && [ "$f" -nt "$v" ]; then echo "app-backups-verify: $id failed after its last pass" >&2; bad=1; fi
+        done
+        exit "$bad"
+      '';
+    };
+
     assertions = [{
       assertion = lib.all (s: cfg.streams.senders ? ${s}) (lib.optionals (cfg.streams.resources != [ ]) (lib.attrNames cfg.streams.prefixes));
       message = "nixbackup.appReceiver: every stream prefix needs its sender (address and key) in streams.senders.";

@@ -741,12 +741,7 @@
               };
               # the existing kinds, registered in the next step of the rule (their proofs exist per module today)
               pending = {
-                app-backups-verify = "srv's verdicts of files, buckets and streams";
-                btrbk-nixbackup = "btrbkPush";
-                nixbackup-btrbk-pull = "btrbkPull (received_uuid + readonly)";
-                nixbackup-mail-export-daily = "mailExport (stamp after every account)";
-                nixbackup-mail-export-full = "mailExport, the monthly full copy";
-                nixbackup-rclone-copy-media = "rcloneCopy (the copy proven against the bucket)";
+                btrbk-nixbackup = "btrbkPush: no user in the fleet (the e2-micro left btrfs on 2026-12-09); its proof (the target's newest received snapshot, read over ssh) comes with its next user";
               };
               unregistered = h:
                 let reg = map (e: e.unit) (lib.attrValues h.config.nixbackup.backups); in
@@ -770,7 +765,8 @@
             assert evaluates (job { startAt = "*-*-* 02:00:00 Europe/Zurich"; } // { nixbackup.backups.j = { unit = "j"; inherit proof; runMinutes = 1; }; });
             assert !evaluates (job { startAt = "daily"; } // { nixbackup.backups.j = { unit = "j"; runMinutes = 1; }; });
             assert !evaluates (job { } // { nixbackup.backups.j = { unit = "j"; inherit proof; runMinutes = 1; }; });
-            assert !evaluates (job { startAt = "*-*-01 02:00:00"; } // { nixbackup.backups.j = { unit = "j"; inherit proof; runMinutes = 1; }; });
+            assert evaluates (job { startAt = "*-*-01 02:00:00"; } // { nixbackup.backups.j = { unit = "j"; inherit proof; runMinutes = 1; }; });
+            assert !evaluates (job { startAt = "quarterly"; } // { nixbackup.backups.j = { unit = "j"; inherit proof; runMinutes = 1; }; });
             assert evaluates (job { } // { nixbackup.backups.j = { unit = "j"; inherit proof; runMinutes = 1; schedule = "daily"; boundBy = "the arrival of a set"; }; });
             pkgs.writeText "nixbackup-backup-proofs" "ok";
 

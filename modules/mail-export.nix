@@ -432,6 +432,12 @@ in
       description = "systemd OnCalendar of the incremental job. Backups are the one place where wall-clock time is the point.";
     };
 
+    runMinutes = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 60;
+      description = "The run time assumed for the arrival proofs' limits until a run has been measured.";
+    };
+
     fullOn = lib.mkOption {
       type = lib.types.str;
       default = "*-*-01 00:30:00";
@@ -463,7 +469,29 @@ in
     };
   };
 
+  imports = [ ./backups.nix ];
+
   config = lib.mkIf cfg.enable {
+    # arrival proof: the stamp of this run (written only after every account finished clean) and, for every account, its copy:
+    # daily the mirror current/<account>/Maildir, full the month's full/<YYYY-MM>/<account> (renamed into place when complete)
+    nixbackup.backups = lib.genAttrs [ "mail-export-daily" "mail-export-full" ] (id:
+      let mode = lib.removePrefix "mail-export-" id; in {
+        unit = "nixbackup-${id}";
+        runMinutes = cfg.runMinutes;
+        proof = pkgs.writeShellScript "${id}-proof" ''
+          set -uo pipefail
+          export PATH=${lib.makeBinPath [ pkgs.coreutils ]}
+          root=${lib.escapeShellArg (toString cfg.rootDir)}
+          s=$root/state/stamp-${mode}
+          [ -e "$s" ] && [ "$(tr -dc 0-9 < "$s")" -ge "$1" ] || { echo "mail export ${mode}: no stamp of this run" >&2; exit 1; }
+          for a in ${lib.escapeShellArgs (lib.attrNames cfg.accounts)}; do
+            ${if mode == "daily" then ''d=$root/current/$a/Maildir'' else ''d=$root/full/$(date -d "@$1" +%Y-%m)/$a''}
+            [ -d "$d" ] || { echo "mail export ${mode}: $d is missing" >&2; exit 1; }
+          done
+        '';
+      });
+
+
     assertions = [
       {
         assertion = cfg.accounts != { };

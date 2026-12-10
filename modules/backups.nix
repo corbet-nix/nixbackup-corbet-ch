@@ -53,11 +53,13 @@ let
       days = if hasDays then daysOf (builtins.head noZone) else lib.range 0 6;
       rest = if hasDays then builtins.tail noZone else noZone;
       expr = lib.concatStringsSep " " rest;
-      bad = throw "nixbackup.backups.${id}: cannot derive a period from the calendar \"${cal}\" (supported: hourly, daily, weekly, [<weekdays>] *-*-* HH:MM[:SS] [<zone>], *-*-* *:MM[:SS])";
+      bad = throw "nixbackup.backups.${id}: cannot derive a period from the calendar \"${cal}\" (supported: hourly, daily, weekly, monthly, [<weekdays>] [*-*-*] HH:MM[:SS] [<zone>], *-*-* *:MM[:SS], *-*-DD HH:MM[:SS])";
     in
     if expr == "hourly" || builtins.match "\\*-\\*-\\* \\*:[0-9]{2}(:[0-9]{2})?" expr != null then 1
-    else if expr == "daily" || builtins.match "\\*-\\*-\\* [0-9]{1,2}:[0-9]{2}(:[0-9]{2})?" expr != null then 24 * maxGapDays days
+    else if expr == "daily" || builtins.match "(\\*-\\*-\\* )?[0-9]{1,2}:[0-9]{2}(:[0-9]{2})?" expr != null then 24 * maxGapDays days
     else if expr == "weekly" then 168
+    # once a month: the longest month
+    else if expr == "monthly" || builtins.match "\\*-\\*-[0-9]{2} [0-9]{1,2}:[0-9]{2}(:[0-9]{2})?" expr != null then 31 * 24
     else bad;
 
   timerOf = name: e: config.systemd.timers.${e.unit} or null;

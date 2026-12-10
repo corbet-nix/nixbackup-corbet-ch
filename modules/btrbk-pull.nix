@@ -99,6 +99,12 @@ in
       '';
     };
 
+    runMinutes = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 30;
+      description = "The run time assumed for the arrival proof's limit until a run has been measured.";
+    };
+
     onCalendar = lib.mkOption {
       type = lib.types.str;
       default = "03:30";
@@ -106,7 +112,26 @@ in
     };
   };
 
+  imports = [ ./backups.nix ];
+
   config = lib.mkIf cfg.enable {
+    # arrival proof: the newest snapshot under targetPath was received in this run (created since its start) and completed (btrfs
+    # receive sets received_uuid and the read-only flag only on success)
+    nixbackup.backups.btrbk-pull = {
+      unit = "nixbackup-btrbk-pull";
+      runMinutes = cfg.runMinutes;
+      proof = pkgs.writeShellScript "btrbk-pull-proof" ''
+        set -uo pipefail
+        export PATH=${lib.makeBinPath [ pkgs.coreutils pkgs.btrfs-progs pkgs.gnugrep ]}
+        t=${lib.escapeShellArg cfg.targetPath}
+        newest=$(ls -1t "$t" | head -n 1)
+        [ -n "$newest" ] && [ "$(stat -c %W "$t/$newest")" -ge "$1" ] || { echo "btrbk-pull: nothing received under $t in this run" >&2; exit 1; }
+        show=$(btrfs subvolume show "$t/$newest") || exit 1
+        grep -Eq 'Received UUID:[[:space:]]+[0-9a-f-]{36}' <<<"$show" && grep -Eq 'Flags:.*readonly' <<<"$show" \
+          || { echo "btrbk-pull: $t/$newest is not a completed receive (no received UUID or not read-only)" >&2; exit 1; }
+      '';
+    };
+
     systemd.services.nixbackup-btrbk-pull = {
       description = "Pull btrfs snapshots from ${cfg.remoteHost} to ${cfg.targetPath}";
       path = with pkgs; [

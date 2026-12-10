@@ -55,6 +55,11 @@ let
         default = "weekly";
         description = "systemd OnCalendar of the pull (Persistent: a missed run is made up).";
       };
+      runMinutes = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 1;
+        description = "The run time assumed for the arrival proof's limit until a run has been measured (a handful of small files: a minute).";
+      };
     };
   };
 
@@ -81,6 +86,8 @@ let
       install -d -m 0700 "$dest/$(dirname -- "$p")"
       mv -f -- "$stage/$p" "$dest/$p"
     done
+    # the verified sums go with the copy: the arrival proof (nixbackup.backups) checks the destination against them
+    install -m 0600 "$stage/.remote.sha256" "$dest/.nixbackup-files-pull.sha256"
     echo "nixbackup-files-pull-${name}: ''${#paths[@]} file(s) copied from ${j.remote} and verified (sha256)"
   '';
 in
@@ -93,7 +100,23 @@ in
     };
   };
 
+  imports = [ ./backups.nix ];
+
   config = lib.mkIf (cfg.jobs != { }) {
+    # arrival proof: the sums this run verified are in the destination (written after the renames) and every file matches them
+    nixbackup.backups = lib.mapAttrs' (name: j: lib.nameValuePair "files-pull-${name}" {
+      unit = "nixbackup-files-pull-${name}";
+      inherit (j) runMinutes;
+      proof = pkgs.writeShellScript "files-pull-${name}-proof" ''
+        set -uo pipefail
+        export PATH=${lib.makeBinPath [ pkgs.coreutils ]}
+        sums=${lib.escapeShellArg j.destination}/.nixbackup-files-pull.sha256
+        [ -e "$sums" ] && [ "$(stat -c %Y "$sums")" -ge "$1" ] || { echo "files-pull ${name}: no sums of this run in the destination" >&2; exit 1; }
+        cd ${lib.escapeShellArg j.destination} && sha256sum --quiet -c "$sums"
+      '';
+    }) cfg.jobs;
+
+
     assertions = lib.mapAttrsToList (name: j: {
       assertion = lib.all (p: !(lib.hasPrefix "/" p) && !(lib.elem ".." (lib.splitString "/" p))) j.paths;
       message = "nixbackup.filesPull.jobs.${name}.paths must be relative and contain no `..`";

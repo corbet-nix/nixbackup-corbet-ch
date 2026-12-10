@@ -199,6 +199,7 @@ in
   # The receiver of the per-app backups: the copies' datasets, the senders' forced-command doors, idle-priority verification.
   nixbackup.appReceiver = {
     enable = true;
+    arrivalSchedule = "*-*-* 02:00:00";
     buckets = appBackups.host.buckets;
     files = {
       apps = appBackups.host.files;

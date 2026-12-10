@@ -182,6 +182,12 @@ let
         description = "systemd OnCalendar of the run (Persistent: a missed run is made up at the next boot).";
       };
 
+      runMinutes = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 60;
+        description = "The run time assumed for the arrival proof's limit until a run has been measured.";
+      };
+
       vfsCache = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
@@ -498,7 +504,30 @@ in
     };
   };
 
+  imports = [ ./backups.nix ];
+
   config = lib.mkIf (cfg.jobs != { }) {
+    # arrival proof: this run's verdict is `verified` (written only after the copy was proven against the bucket) and the copy still
+    # holds what the run counted, and at least as many files as the bucket listed
+    nixbackup.backups = lib.mapAttrs' (name: j: lib.nameValuePair "rclone-copy-${name}" {
+      unit = "nixbackup-rclone-copy-${name}";
+      inherit (j) runMinutes;
+      proof = pkgs.writeShellScript "rclone-copy-${name}-proof" ''
+        set -uo pipefail
+        export PATH=${lib.makeBinPath [ pkgs.coreutils pkgs.findutils pkgs.gawk pkgs.gnused ]}
+        state=/var/lib/nixbackup-rclone-copy/${name}
+        for f in verified summary; do
+          [ -e "$state/$f" ] && [ "$(stat -c %Y "$state/$f")" -ge "$1" ] || { echo "rclone-copy ${name}: no $f of this run" >&2; exit 1; }
+        done
+        val() { tr ' ' '\n' < "$state/summary" | sed -n "s/^$1=//p"; }
+        read -r files bytes < <(find ${lib.escapeShellArg j.destination} -type f -printf '%s\n' | awk '{ n++; s += $1 } END { printf "%d %d\n", n, s }')
+        [ "$files" = "$(val copy_files)" ] && [ "$bytes" = "$(val copy_bytes)" ] \
+          || { echo "rclone-copy ${name}: the copy holds $files files / $bytes bytes, the run counted $(val copy_files) / $(val copy_bytes)" >&2; exit 1; }
+        [ "$files" -ge "$(val source_files)" ] || { echo "rclone-copy ${name}: the copy holds fewer files than the bucket listed" >&2; exit 1; }
+      '';
+    }) cfg.jobs;
+
+
     assertions = lib.concatLists (
       lib.mapAttrsToList (name: j: [
         {
