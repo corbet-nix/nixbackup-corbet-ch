@@ -1028,21 +1028,25 @@
                 ];
               };
             in
-            pkgs.runCommand "nixbackup-check-backup-proof-readings" { unit = mini.config.systemd.services.backup-proof-j.serviceConfig.ExecStart; } ''
+            pkgs.runCommand "nixbackup-check-backup-proof-readings"
+              (let sc = mini.config.systemd.services.backup-proof-j.serviceConfig; in {
+                cond = lib.removePrefix "+" sc.ExecCondition; run = sc.ExecStart; post = lib.removePrefix "+" sc.ExecStopPost;
+              }) ''
               mkdir -p bin /tmp/nbr-textfile /tmp/nbr-state
               printf '#!/bin/sh\ncase "$3" in ConditionResult) echo yes ;; InactiveExitTimestampMonotonic) echo 1 ;; ExecMainStartTimestampMonotonic) echo 2 ;; InactiveExitTimestamp) date -d "-1 minute" ;; esac\n' > bin/systemctl
               chmod +x bin/systemctl
-              sed -e 's|/var/lib/nixbackup/proofs|/tmp/nbr-state|g' "$unit" > run.sh
+              for x in cond run post; do sed -e 's|/var/lib/nixbackup/proofs|/tmp/nbr-state|g' -e 's|/run/nixbackup-proof-|/tmp/nbr-state/start-|g' "''${!x}" > $x.sh; done
+              unit() { bash cond.sh || return 0; if bash run.sh; then SERVICE_RESULT=success bash post.sh; return 0; else SERVICE_RESULT=exit-code bash post.sh; return 1; fi; }
               export PATH="$PWD/bin:${lib.makeBinPath [ pkgs.coreutils pkgs.bash pkgs.gnused pkgs.gnugrep ]}"
               f=/tmp/nbr-textfile/nixbackup-proof-j.prom
               touch /tmp/nbr-ok
-              bash run.sh > out.txt 2>&1 || { echo "FAIL — a passing proof failed"; cat out.txt; exit 1; }
+              unit > out.txt 2>&1 || { echo "FAIL — a passing proof failed"; cat out.txt; exit 1; }
               if grep -q '^corbet_backup_proof_last_failure' $f; then echo "FAIL — a failure without one"; cat $f; exit 1; fi
               grep -q '^corbet_backup_proof_deadline_seconds{backup="j",unit="j"} 864[0-9][0-9]$' $f || { echo "FAIL — the limit is not period + measured run"; cat $f; exit 1; }
               last=$(sed -n 's/^corbet_backup_proof_last_success_timestamp_seconds{backup="j",unit="j"} //p' $f)
               [ -n "$last" ] || { echo "FAIL — no last success"; cat $f; exit 1; }
               rm /tmp/nbr-ok
-              if bash run.sh > out.txt 2>&1; then echo "FAIL — a failing proof passed"; exit 1; fi
+              if unit > out.txt 2>&1; then echo "FAIL — a failing proof passed"; exit 1; fi
               grep -q '^corbet_backup_proof_last_failure_timestamp_seconds{backup="j",unit="j"} [0-9]*$' $f || { echo "FAIL — no last failure"; cat $f; exit 1; }
               grep -q "^corbet_backup_proof_last_success_timestamp_seconds{backup=\"j\",unit=\"j\"} $last$" $f || { echo "FAIL — the last pass was not kept"; cat $f; exit 1; }
               echo "a pass writes its time and the limit; a failure writes its time and keeps the last pass" > $out

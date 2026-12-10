@@ -101,23 +101,41 @@ let
     }
   '';
 
-  proofUnit = name: e: pkgs.writeShellScript "backup-proof-${name}" ''
+  # The proof unit in three steps, so that the proof itself may run as the JOB's identity (proofService: its User or DynamicUser, its
+  # LoadCredential) while the bookkeeping stays root's ("+" commands):
+  #   ExecCondition  + which run is to be proven: the job's last start, written to /run/nixbackup-proof-<id>.start; a run that was skipped
+  #                    by a condition, or did not reach its main process (ExecCondition), proves nothing: the proof unit is skipped too
+  #   ExecStart        `<proof> <start>` with the unit's identity
+  #   ExecStopPost   + a pass: the stamp, the measured run, the readings; a failure: the readings of a failure
+  startFile = name: "/run/nixbackup-proof-${name}.start";
+  proofCond = name: e: pkgs.writeShellScript "backup-proof-${name}-condition" ''
     set -uo pipefail
     u=${lib.escapeShellArg e.unit}
     show() { systemctl show -P "$1" "$u"; }
-    ${if cfg'.textfileDir != null then readings name e else "readings() { :; }"}
-    if [ "$(show ConditionResult)" = no ]; then echo "backup-proof ${name}: $u was skipped by its condition: nothing to prove"; exit 0; fi
+    rm -f ${startFile name}
+    if [ "$(show ConditionResult)" = no ]; then echo "backup-proof ${name}: $u was skipped by its condition: nothing to prove"; exit 1; fi
     started=$(show InactiveExitTimestampMonotonic); main=$(show ExecMainStartTimestampMonotonic)
-    if [ "''${main:-0}" -lt "''${started:-0}" ]; then echo "backup-proof ${name}: $u did not run its main process (ExecCondition): nothing to prove"; exit 0; fi
-    start=$(date -d "$(show InactiveExitTimestamp)" +%s) || { echo "backup-proof ${name}: no start time of $u" >&2; readings fail; exit 1; }
-    ${e.proof} "$start" || { echo "backup-proof ${name}: FAILED: the destination does not hold the run of $u started at $(date -u -d "@$start" +%FT%TZ)" >&2; readings fail; exit 1; }
+    if [ "''${main:-0}" -lt "''${started:-0}" ]; then echo "backup-proof ${name}: $u did not run its main process (ExecCondition): nothing to prove"; exit 1; fi
+    start=$(date -d "$(show InactiveExitTimestamp)" +%s) || { echo "backup-proof ${name}: no start time of $u" >&2; exit 1; }
+    echo "$start" > ${startFile name}
+  '';
+  proofRun = name: e: pkgs.writeShellScript "backup-proof-${name}-run" ''
+    start=$(cat ${startFile name})
+    ${e.proof} "$start" || { echo "backup-proof ${name}: FAILED: the destination does not hold the run of ${e.unit} started at $(date -u -d "@$start" +%FT%TZ)" >&2; exit 1; }
+  '';
+  proofPost = name: e: pkgs.writeShellScript "backup-proof-${name}-post" ''
+    set -uo pipefail
+    ${if cfg'.textfileDir != null then readings name e else "readings() { :; }"}
+    [ -e ${startFile name} ] || exit 0  # skipped: nothing was proven or refuted
+    start=$(cat ${startFile name}); rm -f ${startFile name}
+    if [ "''${SERVICE_RESULT:-}" != success ]; then readings fail; exit 0; fi
     now=$(date +%s)
     # the measured run (start to proof), the last 14 kept; the longest is the run-time part of the limit
     { tail -n 13 ${stateDir}/.${name}.runs 2>/dev/null; echo $(( now - start )); } >${stateDir}/.${name}.runs.tmp && mv -f ${stateDir}/.${name}.runs.tmp ${stateDir}/.${name}.runs
     sort -n ${stateDir}/.${name}.runs | tail -n 1 >${stateDir}/.${name}.runtime.tmp && mv -f ${stateDir}/.${name}.runtime.tmp ${stateDir}/.${name}.runtime
     echo "$now" >${stateDir}/.${name}.tmp && mv -f ${stateDir}/.${name}.tmp ${stateDir}/${name}
     readings pass
-    echo "backup-proof ${name}: the run of $u started at $(date -u -d "@$start" +%FT%TZ) arrived"
+    echo "backup-proof ${name}: the run of ${e.unit} started at $(date -u -d "@$start" +%FT%TZ) arrived"
   '';
 in
 {
@@ -166,6 +184,15 @@ in
           description = "OnCalendar of what bounds a job WITHOUT a timer of its own (an event-started job); `boundBy` says which event. Null: the job's own timer.";
         };
         boundBy = lib.mkOption { type = lib.types.nullOr lib.types.str; default = null; description = "The event that starts a job without a timer (with `schedule`)."; };
+        proofService = lib.mkOption {
+          type = lib.types.attrs;
+          default = { };
+          example = lib.literalExpression ''{ requires = [ "job-unseal.service" ]; after = [ "job-unseal.service" ]; serviceConfig = { DynamicUser = true; LoadCredential = [ "pgpass:/run/secrets/job-db" ]; }; environment = { PGHOST = "db.example"; }; }'';
+          description = ''
+            Merged into backup-proof-<id>.service: for a proof that reads its destination with the JOB's own identity, the job's user
+            and the job's own credential source (its LoadCredential, its unseal unit), never a copy and never a new credential.
+          '';
+        };
         monitor = lib.mkOption { type = lib.types.bool; default = true; description = "Add the stampfile row proof-<id> to nixbackup.monitor (when that is enabled on this host)."; };
       };
     });
@@ -187,11 +214,11 @@ in
       systemd.services = lib.mkMerge (lib.mapAttrsToList
         (name: e: {
           ${e.unit}.unitConfig.OnSuccess = [ "backup-proof-${name}.service" ];
-          "backup-proof-${name}" = {
+          "backup-proof-${name}" = lib.recursiveUpdate {
             description = "Arrival proof of ${e.unit}: its destination holds this run";
             path = [ pkgs.coreutils pkgs.systemd ];
-            serviceConfig = { Type = "oneshot"; ExecStart = proofUnit name e; };
-          };
+            serviceConfig = { Type = "oneshot"; ExecCondition = "+${proofCond name e}"; ExecStart = proofRun name e; ExecStopPost = "+${proofPost name e}"; };
+          } e.proofService;
         })
         cfg);
       nixbackup.monitor.targets = lib.mkIf config.nixbackup.monitor.enable (lib.mapAttrs'
