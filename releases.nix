@@ -5,6 +5,6 @@
   # cbkp (corbet-infra): the backup tool; `cbkp push` is the files case of lib.appBackups.
   cbkp = {
     version = "0.1.0";
-    hash = "sha256-IVyC+dp4NPsYH81ZxEmEMaPWZPfKiPGeH3FSHF6R5Ek=";
+    hash = "sha256-pHmL/ORJbeGoKnov+oSXCDxs1Gq+8enZ8GL9oa8mtJE=";
   };
 }
