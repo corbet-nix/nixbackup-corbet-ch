@@ -125,7 +125,6 @@ let
         kind = "ConfigMap";
         metadata = { name = pushName; namespace = ns; labels = labels pushName; };
         data = {
-          "push.sh" = script "push.sh";
           "plan.json" = json (pushPlan a);
           "known_hosts" = site.source.knownHosts + "\n";
           # ssh refuses a uid without a passwd entry; the image's own file knows only root and nobody
@@ -161,7 +160,7 @@ let
                   name = "push";
                   image = site.source.image;
                   imagePullPolicy = "Never";
-                  command = [ "bash" "/scripts/push.sh" ];
+                  command = [ "cbkp" "push" ];
                   env = [ { name = "APP_BACKUP_PLAN"; value = "/scripts/plan.json"; } { name = "HOME"; value = "/tmp"; } ];
                   securityContext = secure;
                   resources = requests;

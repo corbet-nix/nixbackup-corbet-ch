@@ -104,7 +104,7 @@
         # Per-app backups from ONE declared list (lib/app-backups.nix): the Kubernetes objects of the senders and the receiver, the
         # secrets-sync entries, the receiver's and the senders' module values, a generated table. `appBackups { inherit lib; } { apps; site; }`.
         appBackups = import ./lib/app-backups.nix;
-        # The image of the files pushes (rsync, ssh, sqlite3): `appBackupImage { inherit pkgs; }` -> a dockerTools image (imageTag = its content hash).
+        # The image of the files pushes (cbkp from its release, rsync, ssh): `appBackupImage { inherit pkgs; }` -> a dockerTools image (imageTag = its content hash).
         appBackupImage = import ./pkgs/app-backup-image.nix;
       };
 

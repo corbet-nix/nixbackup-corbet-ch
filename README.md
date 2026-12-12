@@ -598,8 +598,8 @@ list of apps into the generated objects and module inputs. See
 ### `lib.appBackupImage` — `pkgs/app-backup-image.nix`
 
 `nixbackup.lib.appBackupImage { inherit pkgs; }` (optionally `name`) builds a
-layered image containing rsync, an ssh client, sqlite, and the tools used by
-the file-push script. The default image name is defined in
+layered image containing `cbkp` (fetched from its release by version and
+hash, `releases.nix`), rsync and an ssh client; the push runs `cbkp push`. The default image name is defined in
 `pkgs/app-backup-image.nix`.
 
 ## Checks and tests
