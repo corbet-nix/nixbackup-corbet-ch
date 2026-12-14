@@ -56,7 +56,9 @@
 # Success is proven, not assumed: the stamp files hold a bare epoch and are
 # written only after EVERY account finished clean. Point nixbackup.monitor at
 # them (kind = "stampfile"). One failing account does not stop the others, but
-# it keeps the stamp from advancing, so the monitor goes red.
+# it keeps the stamp from advancing, so the monitor goes red. One thing is retried: an IMAP connection that was made and then lost
+# (mbsync prints "Socket error: ..." or "IMAP error: unexpected EOF") is opened once more for that account, and the sync resumes from
+# mbsync's own state. A refused login, a refused connection or a second drop fail the account at once and stay as loud as before.
 {
   config,
   lib,
@@ -143,6 +145,7 @@ let
       pkgs.vdirsyncer
       pkgs.coreutils
       pkgs.findutils
+      pkgs.gnugrep
       pkgs.util-linux # flock, mountpoint
     ];
     text = ''
@@ -176,6 +179,26 @@ let
       work=$(mktemp -d)
       trap 'rm -rf "$work"' EXIT
       failed=""
+
+      # One mbsync run of one account, with ONE new connection when the first one dropped. isync has no retry setting of its own (its
+      # `Timeout` only bounds a single connect or read), and its exit status is 1 for every kind of failure, so the event is read from
+      # what it prints: a connection that was made and then lost is "Socket error: ..." (TLS handshake, read, write, timeout) or
+      # "IMAP error: unexpected EOF" / "unexpected BYE". Anything else (a refused login, a refused connection, a bad configuration, a
+      # server error) fails at once: a second try cannot change it, and it is exactly what the night must report. The second run
+      # resumes: mbsync keeps its sync state (and a journal) beside each Maildir, so what the first run stored is not fetched again.
+      # A second drop fails the account like any other failure, loudly, through $failed.
+      mbsync_account() {
+        local rc=0 err="$work/mbsync.err"
+        mbsync -c "$work/mbsyncrc" src 2> "$err" || rc=$?
+        cat "$err" >&2
+        if [ "$rc" != 0 ] && grep -Eq '^(Socket error|IMAP error: unexpected (EOF|BYE))' "$err"; then
+          echo "mbsync: the connection for $1 was lost; reconnecting once (the sync resumes from its state)" >&2
+          rc=0
+          mbsync -c "$work/mbsyncrc" src 2> "$err" || rc=$?
+          cat "$err" >&2
+        fi
+        return "$rc"
+      }
 
       export_account() {
         local dir="$1" login="$2" pwfile="$3" mail="$4" dav="$5" calpath="$6" cardpath="$7"
@@ -219,7 +242,7 @@ let
       SyncState *
       CopyArrivalDate yes
       EOF
-          mbsync -c "$work/mbsyncrc" src || failed="$failed $dir(mail)"
+          mbsync_account "$dir" || failed="$failed $dir(mail)"
         fi
 
         if [ "$dav" = 1 ]; then

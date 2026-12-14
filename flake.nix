@@ -1859,6 +1859,105 @@
                 run_case keep "$keepScript" 0
                 echo ok > $out
               '';
+
+          # 13. A dropped IMAP connection, by BEHAVIOUR: the rendered daily job runs end to end through the real isync against a small
+          #     IMAP server over TLS on loopback (tests/mail-export/fake-imap.py) that drops connections on a plan. A connection that
+          #     was made and then lost (cut at the TLS handshake, or in the middle of a message) costs that account one new connection
+          #     and the sync resumes, every message exactly once; a second drop, or a refused login, fails the account at once and
+          #     keeps the stamp back; one failing account never stops the other.
+          mail-export-retries-a-drop =
+            let
+              h = lib.nixosSystem {
+                inherit system;
+                modules = [
+                  self.nixosModules.mailExport
+                  bareStubs
+                  {
+                    nixbackup.mailExport = {
+                      enable = true;
+                      rootDir = "/mnt/files-backup/mail";
+                      requireMountpoint = false;
+                      imap.host = "imap.example.org";
+                      dav.baseUrl = "https://mail.example.org/dav/";
+                      passwordFile = "/run/secrets/mail-export-password";
+                      accounts = {
+                        alice.dav = false;
+                        bob.dav = false;
+                      };
+                    };
+                  }
+                ];
+              };
+              script = builtins.head (lib.splitString " " h.config.systemd.services.nixbackup-mail-export-daily.serviceConfig.ExecStart);
+            in
+            pkgs.runCommand "nixbackup-check-mail-export-retries-a-drop"
+              {
+                nativeBuildInputs = [ pkgs.isync pkgs.python3 pkgs.openssl pkgs.coreutils pkgs.gnugrep ];
+                inherit script;
+                server = ./tests/mail-export/fake-imap.py;
+              }
+              ''
+                export HOME=$PWD
+                fail() { echo "FAIL - $*" >&2; [ ! -f job.log ] || cat job.log >&2; [ ! -f conn.log ] || { echo "connections:" >&2; cat conn.log >&2; }; exit 1; }
+                openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem -days 2 -subj /CN=127.0.0.1 \
+                  -addext subjectAltName=IP:127.0.0.1 2> /dev/null || fail "no certificate"
+                mkdir cred; printf pw > cred/pw-shared
+                port=19940
+                # scenario <name> <plan>: a fresh export root and a fresh server whose connections follow <plan>; leaves rc, job.log, conn.log
+                scenario() {
+                  name=$1 plan=$2; port=$((port + 1))
+                  rm -rf root conn.log job.log; mkdir root
+                  python3 "$server" "$port" cert.pem key.pem "$plan" conn.log 3 &
+                  spid=$!
+                  for _ in $(seq 100); do [ -e conn.log ] && break; sleep 0.1; done
+                  [ -e conn.log ] || fail "$name: the server did not start"
+                  sed -e "s|/mnt/files-backup/mail|$PWD/root|; s|^Host .*|Host 127.0.0.1|; s|^Port .*|Port $port|" "$script" > job.sh
+                  rc=0
+                  env -i HOME="$PWD" PATH=${lib.makeBinPath [ pkgs.coreutils ]} CREDENTIALS_DIRECTORY="$PWD/cred" SSL_CERT_FILE="$PWD/cert.pem" \
+                    ${pkgs.bash}/bin/bash job.sh daily > job.log 2>&1 || rc=$?
+                  kill "$spid"; wait "$spid" 2> /dev/null || true
+                  conns=$(wc -l < conn.log)
+                }
+                msgs() { find "root/current/$1/Maildir/INBOX" -type f -name '*,U=*' 2> /dev/null | wc -l; }
+                stamp() { [ -s root/state/stamp-daily ]; }
+
+                scenario "no drop" ok
+                [ "$rc" = 0 ] && stamp || fail "no drop: the job failed"
+                [ "$conns" = 2 ] && [ "$(msgs alice)" = 3 ] && [ "$(msgs bob)" = 3 ] || fail "no drop: expected 2 connections and 3 messages each"
+                ! grep -q reconnecting job.log || fail "no drop: a clean run reconnected"
+                echo "ok   - a clean night uses one connection per account and reconnects nowhere"
+
+                scenario "handshake drop" drop,ok
+                [ "$rc" = 0 ] && stamp || fail "handshake drop: one dropped connection failed the night"
+                [ "$conns" = 3 ] && [ "$(msgs alice)" = 3 ] && [ "$(msgs bob)" = 3 ] || fail "handshake drop: expected 3 connections and 3 messages each"
+                [ "$(grep -c 'reconnecting once' job.log)" = 1 ] || fail "handshake drop: the reconnect was not announced exactly once"
+                echo "ok   - a connection cut at the handshake: that account reconnects once, the night passes with the stamp"
+
+                scenario "mid drop" mid,ok
+                [ "$rc" = 0 ] && stamp || fail "mid drop: one connection lost during a fetch failed the night"
+                [ "$conns" = 3 ] && [ "$(msgs alice)" = 3 ] && [ "$(msgs bob)" = 3 ] || fail "mid drop: expected 3 connections and every message exactly once"
+                echo "ok   - a connection lost during a fetch: the retry resumes, every message exactly once"
+
+                scenario "one drop per account" drop,ok,drop,ok
+                [ "$rc" = 0 ] && stamp && [ "$conns" = 4 ] && [ "$(msgs alice)" = 3 ] && [ "$(msgs bob)" = 3 ] \
+                  || fail "one drop per account: each account must get its own reconnect"
+                echo "ok   - the one retry is per account, not per night"
+
+                scenario "second drop" ok,drop
+                [ "$rc" = 1 ] || fail "second drop: the job did not fail"
+                ! stamp || fail "second drop: a failed night wrote the stamp"
+                grep -q 'FAILED: bob(mail)$' job.log || fail "second drop: the failure is not named"
+                [ "$conns" = 3 ] || fail "second drop: expected exactly 3 connections (alice 1, bob 2), got $conns"
+                [ "$(msgs alice)" = 3 ] || fail "second drop: the failing account stopped the other"
+                echo "ok   - a second drop fails that account loudly after exactly one retry; the other account is complete; no stamp"
+
+                scenario "refused login" nologin
+                [ "$rc" = 1 ] && ! stamp && grep -q 'FAILED: alice(mail) bob(mail)$' job.log || fail "refused login: the job did not fail for both accounts"
+                [ "$conns" = 2 ] || fail "refused login: a refusal was retried ($conns connections)"
+                ! grep -q reconnecting job.log || fail "refused login: announced a reconnect"
+                echo "ok   - a refused login is never retried and fails at once"
+                echo ok > $out
+              '';
         }
       );
 

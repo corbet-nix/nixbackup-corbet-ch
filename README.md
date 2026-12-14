@@ -414,7 +414,10 @@ Calendar and address-book collections are those below each account's own DAV
 homes (the configured home URL, not the other homes a server may list). The server is only ever read: mail
 is pulled (deletions are mirrored on the local side only) and both DAV storages
 are read-only, so a local change never reaches the server (a deleted local file
-comes back one run later).
+comes back one run later). One thing is retried: an IMAP connection that was made
+and then lost (isync prints `Socket error: ...` or `IMAP error: unexpected EOF`)
+is opened once more for that account and the sync resumes from isync's own state;
+a refused login, a refused connection or a second drop fail the account at once.
 
 | option | type | default | purpose |
 |---|---|---|---|
