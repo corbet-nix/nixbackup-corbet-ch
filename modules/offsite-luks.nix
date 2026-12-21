@@ -60,13 +60,27 @@ let
     set -u
     key=''${RUNTIME_DIRECTORY:?}/ssh-key
     ${lib.optionalString (cfg.spool.prepareKeyScript != null) ''
-      ${cfg.spool.prepareKeyScript}
-    ''}
-    ${lib.optionalString (cfg.spool.prepareKeyScript == null) ''
-      if [ -n "''${CREDENTIALS_DIRECTORY:-}" ] && [ "$CREDENTIALS_DIRECTORY/ssh-key" != "$key" ]; then
-        install -m 0600 "$CREDENTIALS_DIRECTORY/ssh-key" "$key"
+      if ! (${cfg.spool.prepareKeyScript}); then
+        echo "nixbackup-offsite-luks: prepareKeyScript failed" >&2
+        exit 1
       fi
     ''}
+    ${lib.optionalString (cfg.spool.prepareKeyScript == null) ''
+      if [ -z "''${CREDENTIALS_DIRECTORY:-}" ]; then
+        echo "nixbackup-offsite-luks: CREDENTIALS_DIRECTORY is unset (the ssh-key credential was not loaded)" >&2
+        exit 1
+      fi
+      if [ "$CREDENTIALS_DIRECTORY/ssh-key" != "$key" ]; then
+        if ! install -m 0600 "$CREDENTIALS_DIRECTORY/ssh-key" "$key"; then
+          echo "nixbackup-offsite-luks: installing the ssh-key credential into the runtime directory failed" >&2
+          exit 1
+        fi
+      fi
+    ''}
+    if [ ! -s "$key" ]; then
+      echo "nixbackup-offsite-luks: no spool SSH key at $key (prepareKeyScript or the credential did not provide one)" >&2
+      exit 1
+    fi
     if ! sealed=$(${cbkpBin} offsite seal); then
       echo "nixbackup-offsite-luks: cbkp offsite seal failed" >&2
       exit 1

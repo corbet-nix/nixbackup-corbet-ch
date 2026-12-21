@@ -2716,6 +2716,34 @@
                 push.afterUnits = [ ];
                 push.schedule = "*-*-* 04:30:00";
               };
+              # The timer-started and event-started valid configs must reach
+              # toplevel.drvPath: only there do backups.nix's assertions run
+              # (a bare attr access above never forced them, which is how the
+              # timer-started schedule/boundBy defect slipped past). The
+              # event-started config also declares the bound unit and its timer.
+              hTimerOk = lib.nixosSystem {
+                inherit system;
+                modules = [
+                  self.nixosModules.offsiteBackup
+                  bareStubs
+                  (validConfig {
+                    push.afterUnits = [ ];
+                    push.schedule = "*-*-* 04:30:00";
+                  })
+                ];
+              };
+              hEventOk = lib.nixosSystem {
+                inherit system;
+                modules = [
+                  self.nixosModules.offsiteBackup
+                  bareStubs
+                  (validConfig { })
+                  {
+                    systemd.services.example-snapshot = { };
+                    systemd.timers.example-snapshot.timerConfig.OnCalendar = "daily";
+                  }
+                ];
+              };
               hSpool = mk {
                 spool = {
                   enable = true;
@@ -2730,17 +2758,21 @@
                   ];
                 };
               };
-              renderedItems = h.config.nixbackup.offsiteBackup.items;
               wantItems = map (i: builtins.removeAttrs i [ ]) validItems;
               pushSvc = h.config.systemd.services.nixbackup-offsite-backup;
               pushEnv = pushSvc.environment;
               noUploadEnv = hNoUpload.config.systemd.services.nixbackup-offsite-backup.environment;
               itemsFile = pushEnv.ITEMS;
-              itemsJsonText = builtins.readFile itemsFile;
               spoolKeyLine = lib.head hSpool.config.users.users.offsite-spool.openssh.authorizedKeys.keys;
               receiveScript = lib.elemAt (lib.splitString "\"" spoolKeyLine) 3;
             in
-            assert lib.assertMsg (builtins.fromJSON itemsJsonText == wantItems)
+            assert lib.assertMsg
+              (builtins.seq (builtins.unsafeDiscardStringContext hTimerOk.config.system.build.toplevel.drvPath) true)
+              "offsiteBackup: a valid timer-started config must evaluate toplevel.drvPath (backups.nix assertions included)";
+            assert lib.assertMsg
+              (builtins.seq (builtins.unsafeDiscardStringContext hEventOk.config.system.build.toplevel.drvPath) true)
+              "offsiteBackup: a valid event-started config (bound timer declared) must evaluate toplevel.drvPath (backups.nix assertions included)";
+            assert lib.assertMsg (builtins.fromJSON (builtins.readFile itemsFile) == wantItems)
               "offsiteBackup: the ITEMS JSON must round-trip the declared items (names/kinds/min/max/optional fields, no extra keys)";
             assert lib.assertMsg (
               pushEnv ? UPLOAD
@@ -2749,22 +2781,28 @@
               && pushEnv ? PGHOST
               && pushEnv.PGHOST == "db.example.org"
             ) "offsiteBackup: upload=true must set UPLOAD=1, the pgpass credential and PGHOST";
-            assert lib.assertMsg (
-              noUploadEnv ? UPLOAD
-              && noUploadEnv.UPLOAD == "0"
-              && !(noUploadEnv ? PGHOST)
-              && hNoUpload.config.systemd.services.nixbackup-offsite-backup.serviceConfig.LoadCredential == [ ]
-            ) "offsiteBackup: upload=false must set UPLOAD=0 with no PGHOST and no pgpass credential";
+            assert lib.assertMsg
+              (
+                noUploadEnv ? UPLOAD
+                && noUploadEnv.UPLOAD == "0"
+                && !(noUploadEnv ? PGHOST)
+                && hNoUpload.config.systemd.services.nixbackup-offsite-backup.serviceConfig.LoadCredential == [ ]
+                && !(hNoUpload.config.nixbackup.backups ? "offsite-backup")
+              )
+              "offsiteBackup: upload=false must set UPLOAD=0 with no PGHOST, no pgpass credential and (proof.enable defaults to upload) no arrival proof";
             assert lib.assertMsg (
               !(h.config.systemd.timers ? nixbackup-offsite-backup)
               && (h.config.nixbackup.backups ? "offsite-backup")
               && h.config.nixbackup.backups."offsite-backup".boundBy == "example-snapshot.service"
             ) "offsiteBackup: event-started push has no timer and names boundBy";
-            assert lib.assertMsg (
-              (hTimer.config.systemd.timers ? nixbackup-offsite-backup)
-              && hTimer.config.systemd.timers.nixbackup-offsite-backup.timerConfig.OnCalendar == "*-*-* 04:30:00"
-              && hTimer.config.nixbackup.backups."offsite-backup".boundBy == null
-            ) "offsiteBackup: timer-started push has the declared timer and no boundBy";
+            assert lib.assertMsg
+              (
+                (hTimer.config.systemd.timers ? nixbackup-offsite-backup)
+                && hTimer.config.systemd.timers.nixbackup-offsite-backup.timerConfig.OnCalendar == "*-*-* 04:30:00"
+                && hTimer.config.nixbackup.backups."offsite-backup".boundBy == null
+                && hTimer.config.nixbackup.backups."offsite-backup".schedule == null
+              )
+              "offsiteBackup: timer-started push has the declared timer, and the backups registration carries neither boundBy nor schedule (backups.nix reads the unit's own timer)";
             assert lib.assertMsg (
               (hSpool.config.users.users ? offsite-spool)
               && lib.hasPrefix "restrict,from=\"192.0.2.10\",command=\"" spoolKeyLine
@@ -2779,7 +2817,7 @@
               nixbackup.offsiteBackup = {
                 enable = true;
                 cbkpPackage = null;
-                inherit recipient0;
+                recipient = recipient0;
                 items = validItems;
                 pg = {
                   host = "db.example.org";
@@ -2792,7 +2830,7 @@
               nixbackup.offsiteBackup = {
                 enable = true;
                 cbkpPackage = stubCbkp;
-                inherit recipient0;
+                recipient = recipient0;
                 items = [ ];
                 pg = {
                   host = "db.example.org";
@@ -2805,7 +2843,7 @@
               nixbackup.offsiteBackup = {
                 enable = true;
                 cbkpPackage = stubCbkp;
-                inherit recipient0;
+                recipient = recipient0;
                 items = validItems ++ [ (lib.head validItems) ];
                 pg = {
                   host = "db.example.org";
@@ -2818,7 +2856,7 @@
               nixbackup.offsiteBackup = {
                 enable = true;
                 cbkpPackage = stubCbkp;
-                inherit recipient0;
+                recipient = recipient0;
                 items = [
                   {
                     name = "bad-item";
@@ -2839,7 +2877,7 @@
               nixbackup.offsiteBackup = {
                 enable = true;
                 cbkpPackage = stubCbkp;
-                inherit recipient0;
+                recipient = recipient0;
                 items = validItems;
                 pg = {
                   host = "db.example.org";
@@ -2862,7 +2900,7 @@
               nixbackup.offsiteBackup = {
                 enable = true;
                 cbkpPackage = stubCbkp;
-                inherit recipient0;
+                recipient = recipient0;
                 items = validItems;
                 pg = {
                   host = "db.example.org";
@@ -2878,7 +2916,7 @@
               nixbackup.offsiteBackup = {
                 enable = true;
                 cbkpPackage = stubCbkp;
-                inherit recipient0;
+                recipient = recipient0;
                 items = validItems;
                 pg = {
                   host = "db.example.org";
@@ -2899,6 +2937,32 @@
                 push.schedule = "*-*-* 04:30:00";
               };
             }) "offsiteBackup: an empty recipient must be refused";
+            assert lib.assertMsg
+              (buildFailsWith self.nixosModules.offsiteBackup {
+                nixbackup.offsiteBackup = {
+                  enable = true;
+                  cbkpPackage = stubCbkp;
+                  recipient = recipient0;
+                  items = validItems;
+                  pg = {
+                    host = "db.example.org";
+                    passFile = "/run/secrets/offsite-backup-pgpass";
+                  };
+                  spool = {
+                    enable = true;
+                    directory = "/var/lib/offsite-spool-test";
+                    from = [ "192.0.2.10" ];
+                    authorizedKeys = [
+                      {
+                        key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAEXAMPLEKEY spool@example.org";
+                        from = "";
+                      }
+                    ];
+                  };
+                  push.schedule = "*-*-* 04:30:00";
+                };
+              })
+              "offsiteBackup: a per-key spool.authorizedKeys from = \"\" must be refused (it would render from=\"\")";
             pkgs.runCommand "nixbackup-check-offsite-backup-behaviour"
               {
                 nativeBuildInputs = [
@@ -2994,10 +3058,29 @@
               };
               svc = h.config.systemd.services.nixbackup-offsite-luks;
               script = svc.serviceConfig.ExecStart;
+              prepSvc =
+                (lib.nixosSystem {
+                  inherit system;
+                  modules = [
+                    self.nixosModules.offsiteLuks
+                    bareStubs
+                    (validLuks {
+                      spool = {
+                        hosts = [
+                          "192.0.2.10"
+                          "192.0.2.11"
+                        ];
+                        user = "offsite-spool";
+                        knownHostsFile = "/etc/ssh/known_hosts.example";
+                        prepareKeyScript = "exit 7";
+                      };
+                    })
+                  ];
+                }).config.systemd.services.nixbackup-offsite-luks;
+              prepScript = prepSvc.serviceConfig.ExecStart;
               bareSvc = bareSys.config.systemd.services.nixbackup-offsite-luks;
               bareTimer = bareSys.config.systemd.timers.nixbackup-offsite-luks;
               timer = h.config.systemd.timers.nixbackup-offsite-luks;
-              scriptText = builtins.readFile script;
             in
             assert lib.assertMsg
               (
@@ -3026,11 +3109,11 @@
               "offsiteLuks: the bare system-manager-style composition must evaluate the same unit and timer (systemd.units only, no NixOS-only options)";
             assert lib.assertMsg
               (
-                lib.hasInfix "offsite seal" scriptText
-                && lib.hasInfix "CREDENTIALS_DIRECTORY" scriptText
-                && lib.hasInfix "StrictHostKeyChecking=yes" scriptText
-                && lib.hasInfix "UserKnownHostsFile=" scriptText
-                && lib.hasInfix "BatchMode=yes" scriptText
+                lib.hasInfix "offsite seal" (builtins.readFile script)
+                && lib.hasInfix "CREDENTIALS_DIRECTORY" (builtins.readFile script)
+                && lib.hasInfix "StrictHostKeyChecking=yes" (builtins.readFile script)
+                && lib.hasInfix "UserKnownHostsFile=" (builtins.readFile script)
+                && lib.hasInfix "BatchMode=yes" (builtins.readFile script)
               )
               "offsiteLuks: the rendered script must seal, take the key from the credential directory and pin the spool host key";
             assert lib.assertMsg (buildFailsWith self.nixosModules.offsiteLuks {
@@ -3100,7 +3183,7 @@
                   pkgs.coreutils
                   pkgs.gnugrep
                 ];
-                inherit script;
+                inherit script prepScript;
                 cbkpStub = stubCbkp;
               }
               ''
@@ -3164,6 +3247,39 @@
                 if run "192.0.2.10=1"; then fail "a refusal must fail the unit"; fi
                 grep -q "refused the copy" out.log || fail "the refusal was not named"
                 echo "ok   - refusal exit 1 fails the unit"
+
+                # 4. a missing credential key must fail, never read as away (255):
+                #    with no usable key every ssh attempt would 255 and the old
+                #    script logged away/exit 0, hiding a broken key setup
+                rm -rf outdir run cred; mkdir -p run state
+                if env -i HOME="$PWD" PATH="$PWD/bin:${pkgs.bash}/bin:/run/current-system/sw/bin" \
+                    RUNTIME_DIRECTORY="$PWD/run" STATE_DIRECTORY="$PWD/state" \
+                    ITEMS="/nonexistent-items.json" RECIPIENT="age1placeholder" STATE_DIR="$PWD/state" \
+                    SSH_CASE="" SEALED_NAME="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.age" \
+                    ${pkgs.bash}/bin/bash ./job.sh > out.log 2>&1; then
+                  fail "a missing ssh-key credential must fail the unit, not exit 0 as away"
+                fi
+                grep -q "CREDENTIALS_DIRECTORY is unset" out.log || fail "the missing-credential failure was not named"
+                echo "ok   - missing ssh-key credential fails the unit (never away)"
+
+                # 5. a failing prepareKeyScript must fail before any seal/ssh:
+                #    it writes no key, so the explicit key check (and the wrapped
+                #    fragment) must stop the run, not fall through to the 255 loop
+                cp "$prepScript" ./prep.sh
+                sed -i "s|${stubCbkp}/bin/cbkp|$PWD/bin/cbkp|" prep.sh
+                prepSshBin=$(grep -oE '/nix/store/[A-Za-z0-9]+-openssh-[^": ]*/bin' prep.sh | head -1)
+                [ -n "$prepSshBin" ] || fail "no openssh bin dir found in the rendered prepare script"
+                sed -i "s|$prepSshBin|$PWD/bin|" prep.sh
+                rm -rf outdir run; mkdir -p run state
+                if env -i HOME="$PWD" PATH="$PWD/bin:${pkgs.bash}/bin:/run/current-system/sw/bin" \
+                    RUNTIME_DIRECTORY="$PWD/run" STATE_DIRECTORY="$PWD/state" \
+                    ITEMS="/nonexistent-items.json" RECIPIENT="age1placeholder" STATE_DIR="$PWD/state" \
+                    SSH_CASE="" SEALED_NAME="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.age" \
+                    ${pkgs.bash}/bin/bash ./prep.sh > out.log 2>&1; then
+                  fail "a failing prepareKeyScript must fail the unit"
+                fi
+                grep -q "prepareKeyScript failed" out.log || fail "the prepareKeyScript failure was not named"
+                echo "ok   - failing prepareKeyScript fails the unit before sealing"
 
                 echo "ok   - offsiteLuks: seal + pinned SSH push, three-case exit-code contract holds"
                 echo ok > $out

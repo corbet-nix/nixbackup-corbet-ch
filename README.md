@@ -391,7 +391,7 @@ the plain file stays the caller's job (no unseal unit is created here).
 | `nixbackup.offsiteBackup.check.unitName` | string | `"nixbackup-offsite-backup-check"` | The check service and timer. |
 | `nixbackup.offsiteBackup.check.schedule` | string | `"*-*-01 07:00:00"` | `OnCalendar=` of the check timer. |
 | `nixbackup.offsiteBackup.check.maxAgeDays` | positive int | `35` | `MAX_AGE_DAYS=`; must exceed 2. |
-| `nixbackup.offsiteBackup.proof.enable` | bool | `true` | Register `nixbackup.backups."offsite-backup"` with the `cbkp offsite prove` proof. |
+| `nixbackup.offsiteBackup.proof.enable` | bool | `upload` | Register `nixbackup.backups."offsite-backup"` with the `cbkp offsite prove` proof. Defaults to `upload`: a dry run has no PostgreSQL to prove against. |
 | `nixbackup.offsiteBackup.proof.boundByUnit` | string | `""` | Event unit bounding an event-started push; required when `proof.enable` and `push.schedule` is null. |
 
 Each `nixbackup.offsiteBackup.items.<n>`:

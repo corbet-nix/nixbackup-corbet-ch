@@ -93,9 +93,12 @@ let
   ) cfg.spool.authorizedKeys;
 
   boundTimerName = lib.removeSuffix ".service" cfg.proof.boundByUnit;
+  # Timer-started: the push unit's own timer bounds the job, so the backups
+  # registration carries neither schedule nor boundBy (backups.nix reads the
+  # unit's timer). Event-started: the bound unit's timer is the schedule.
   boundSchedule =
     if cfg.push.schedule != null then
-      cfg.push.schedule
+      null
     else
       (config.systemd.timers.${boundTimerName}.timerConfig.OnCalendar or null);
 in
@@ -364,8 +367,8 @@ in
     proof = {
       enable = lib.mkOption {
         type = lib.types.bool;
-        default = true;
-        description = "Register nixbackup.backups.\"offsite-backup\" with the cbkp offsite prove arrival proof.";
+        default = cfg.upload;
+        description = "Register nixbackup.backups.\"offsite-backup\" with the cbkp offsite prove arrival proof. Defaults to upload: a dry run (upload = false) has no PostgreSQL to prove against.";
       };
       boundByUnit = lib.mkOption {
         type = lib.types.str;
@@ -448,6 +451,11 @@ in
       {
         assertion = !cfg.spool.enable || lib.all (k: k.key != "") cfg.spool.authorizedKeys;
         message = "nixbackup.offsiteBackup.spool.authorizedKeys: every key must be non-empty";
+      }
+      {
+        assertion =
+          !cfg.spool.enable || lib.all (k: k.from == null || k.from != "") cfg.spool.authorizedKeys;
+        message = "nixbackup.offsiteBackup.spool.authorizedKeys: a per-key from must be non-empty when set (an empty override would render from=\"\" and match nothing)";
       }
     ];
 
