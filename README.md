@@ -666,7 +666,9 @@ claim proves nothing. All manifest scanning stays in the `cbkp` binary. The resu
 `nixbackup.lib.appBackupImage { inherit pkgs; }` (optionally `name`) builds a
 layered image containing `cbkp` (fetched from its release by version and
 hash, `releases.nix`), rsync and an ssh client; the push runs `cbkp push`. The default image name is defined in
-`pkgs/app-backup-image.nix`.
+`pkgs/app-backup-image.nix`. An optional `cbkpPackage` argument supplies the `cbkp` release package to layer in
+instead (defaulting to the release pinned in `releases.nix`), so a caller can use another `cbkp` build and an
+offline check can build and inspect the image with a stub package.
 
 ## Checks and tests
 
@@ -686,6 +688,7 @@ modules and execute it against mocks. The complete set:
 | `appbackups-verify-s3` | Executes `scripts/app-backups/verify.sh`: an empty bucket listing verifies, a copy without a listed object fails, and a missing listing fails. |
 | `appbackups-lib-generates` | `lib.appBackups` on `examples/app-backups.nix` generates the expected push job, rsync filters, pull, secrets entries, receiver dataset and verify item; invalid bucket/store combinations are refused. |
 | `appbackup-coverage-lib` | `lib.appBackupCoverage` against a mock `cbkp` enforcing the `cbkp coverage` contract (all four flags required, plan JSON must parse and match): the positive+negative derivation succeeds, `passthru.plan`/`passthru.planFile` hold the passed plan, and custom `fraDir`/`nasDir` values reach `cbkp coverage` verbatim. |
+| `app-backup-image-check` | Builds `lib.appBackupImage` offline with a stub `cbkpPackage` (no release fetch) and inspects the layered OCI image: the manifest names `corbet/app-backup:<content-hash>` (non-empty tag), the config runs as `65534:65534` with `PATH=/bin`, `/tmp` is a sticky `1777` directory (read from the layer tar, immune to sandbox umask), and `/bin/cbkp`, `/bin/rsync` and `/bin/ssh` resolve inside the extracted layers to executable files. |
 | `destinations-enforce-invariants` | The generated destinations script sets `canmount=noauto` and `readonly=on`, uses `-s local` at least twice, and unmounts an already-mounted dataset. |
 | `monitor-min-reduces-freshness` | Every snapshot listing is `-d 1`, freshness reduces with `-lt "$oldest"`, the push URL composes as `<base>/<key><suffix>?…`, the caller's suffix is verbatim, and cadence weekdays are one quoted argument with zero-padded hour and minute at both call sites. |
 | `monitor-dynamic-classifies-destination-only-replicas` | Executes the extracted `zfs-dynamic` scan with a mock `zfs`: freshness comes only from the current source-derived leaf, an unknown destination-only replica is named, and a retained one is accepted. |

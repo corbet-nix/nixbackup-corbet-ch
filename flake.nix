@@ -2539,6 +2539,67 @@
                 echo "ok   - appBackupCoverage: positive+negative pass, passthru.plan/planFile hold the plan, custom fraDir/nasDir reach cbkp verbatim"
                 echo ok > $out
               '';
+
+          # lib.appBackupImage, OFFLINE: built with a stub cbkpPackage (no release fetch), then its manifest, runtime
+          # config (User, PATH), the /tmp sticky directory and the /bin/cbkp, /bin/rsync and /bin/ssh entries are
+          # verified inside the extracted layers. dockerTools symlinks /bin/* to /nix/store/..., so the symlink targets
+          # are resolved under ./rootfs; and /tmp's 1777 is read from the layer tar entry, which the sandbox umask
+          # would strip on extraction.
+          app-backup-image-check =
+            let
+              img = self.lib.appBackupImage {
+                inherit pkgs;
+                cbkpPackage = pkgs.writeShellScriptBin "cbkp" "echo cbkp-stub";
+              };
+            in
+            assert lib.assertMsg (
+              img.imageName == "corbet/app-backup"
+            ) "appBackupImage: the stub image must keep the default image name";
+            assert lib.assertMsg (
+              img.imageTag != ""
+            ) "appBackupImage: the stub image must carry a non-empty content-hash tag";
+            pkgs.runCommand "nixbackup-check-app-backup-image"
+              {
+                nativeBuildInputs = [
+                  pkgs.gnutar
+                  pkgs.jq
+                  pkgs.coreutils
+                ];
+                inherit img;
+              }
+              ''
+                fail() { echo "FAIL - $*" >&2; exit 1; }
+                mkdir image rootfs
+                tar -xzf "$img" -C image || fail "the image tarball does not extract"
+                [ -f image/manifest.json ] || fail "the image has no manifest.json"
+                configFile=$(jq -r '.[0].Config' image/manifest.json)
+                [ -n "$configFile" ] && [ -f "image/$configFile" ] || fail "the manifest names no readable config"
+                jq -e '.[0].RepoTags[0] | startswith("corbet/app-backup:")' image/manifest.json >/dev/null || fail "the manifest RepoTags do not name corbet/app-backup:<tag>"
+                jq -e '.config.User == "65534:65534"' "image/$configFile" >/dev/null || fail "the image config User is not 65534:65534"
+                jq -e '.config.Env | index("PATH=/bin")' "image/$configFile" >/dev/null || fail "the image config Env does not contain PATH=/bin"
+
+                tmpSticky=0
+                for layer in $(jq -r '.[0].Layers[]' image/manifest.json); do
+                  tar --no-same-owner -xf "image/$layer" -C rootfs 2>/dev/null || fail "layer $layer does not extract"
+                  if tar -tvf "image/$layer" 2>/dev/null | awk '$1 == "drwxrwxrwt" && $NF == "./tmp/" { found = 1 } END { exit !found }'; then
+                    tmpSticky=1
+                  fi
+                done
+                [ "$tmpSticky" -eq 1 ] || fail "/tmp is not a sticky 1777 directory in any layer"
+                [ -d rootfs/tmp ] || fail "/tmp is missing from the extracted rootfs"
+
+                for b in cbkp rsync ssh; do
+                  [ -e "rootfs/bin/$b" ] || [ -L "rootfs/bin/$b" ] || fail "/bin/$b is missing from the image layers"
+                  target=$(readlink "rootfs/bin/$b" 2>/dev/null || echo "rootfs/bin/$b")
+                  case "$target" in
+                    /*) resolved="rootfs$target" ;;
+                    *) resolved="rootfs/bin/$target" ;;
+                  esac
+                  [ -x "$resolved" ] || fail "/bin/$b does not resolve inside the image to an executable file"
+                done
+                echo "ok   - appBackupImage (stub cbkp): manifest, User 65534:65534, PATH=/bin, /tmp 1777, and executable /bin/cbkp, /bin/rsync, /bin/ssh"
+                echo ok > $out
+              '';
         }
       );
 
