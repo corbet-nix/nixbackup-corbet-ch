@@ -18,7 +18,7 @@ takes this one as an input; its only flake input is `nixpkgs`. See
 
 | output | contents |
 |---|---|
-| `nixosModules` | `destinations`, `autobootstrap`, `monitor`, `btrbkPush`, `localSnapshots`, `btrbkPull`, `filesPull`, `rcloneCopy`, `appReceiver`, `zvolPush`, `mailExport`, `backups` |
+| `nixosModules` | `destinations`, `autobootstrap`, `monitor`, `btrbkPush`, `localSnapshots`, `btrbkPull`, `filesPull`, `rcloneCopy`, `appReceiver`, `zvolPush`, `mailExport`, `s3Pull`, `backups` |
 | `systemManagerModules` | `snapperBackup` (system-manager only; no `nixosModules` export) |
 | `lib` | `tree`, `appBackups`, `appBackupImage` |
 | `checks` | the checks listed under [Checks and tests](#checks-and-tests), for `x86_64-linux` and `aarch64-linux` |
@@ -292,6 +292,61 @@ Each `nixbackup.rcloneCopy.jobs.<name>`:
 | `...transfers` | null or positive int | `null` | rclone `--transfers`; null keeps rclone's default. |
 | `...extraArgs` | list of string | `[ ]` | More flags for `rclone copy`. |
 | `...maxAgeHours` | positive int | `26` | Freshness deadline of the job's monitor target. |
+
+### `nixbackup.s3Pull` — `modules/s3-pull.nix`
+
+Nightly S3-to-ZFS prefix syncs: each declared source (`<volume>` → `<bucket>/<prefix>`) is synced
+with `rclone sync --size-only` from the S3 remote into the leaf dataset mount
+`<mountRoot>/<bucket>/<prefix>`, under a wall-clock run budget (checked before each volume and
+enforced per sync with `timeout -k 60`), with retries, an atomic `status.json` plus `kept/<volume>`
+file tracking, arrival-proof registration in `nixbackup.backups`, and optional Prometheus textfile
+metering. Log stats and the arrival proof are delegated to the caller-supplied `cbkp` package
+(`cbkp pull-stats`, `cbkp pull-proof`); the module stores no credentials (they arrive as systemd
+credentials) and hardcodes no remote, pool or secret path.
+
+The layout unit (`<unitName>-layout.service`, enabled by default) converges only `<datasetRoot>`
+and each bucket parent `<datasetRoot>/<bucket>`; it never creates a missing leaf dataset — a
+missing leaf is an error, so an accidental full download from S3 never starts. The sync service
+itself also refuses a volume whose leaf dataset is missing. A run restricted through the
+`STORAGE_BACKUP_ONLY` environment variable (space-separated volume names) records `partial: true`
+and never advances `lastSuccess`.
+
+| option | type | default | purpose |
+|---|---|---|---|
+| `nixbackup.s3Pull.enable` | bool | `false` | Enable the nightly sync service, timer, layout unit, and arrival proof. |
+| `nixbackup.s3Pull.cbkpPackage` | null or package | `null` | Package providing `bin/cbkp` (`pull-stats` and `pull-proof`); required when enabled. |
+| `nixbackup.s3Pull.rclonePackage` | package | `pkgs.rclone` | rclone. |
+| `nixbackup.s3Pull.zfsPackage` | package | `config.boot.zfs.package` | ZFS tools (`zfs`). |
+| `nixbackup.s3Pull.unitName` | string | `"nixbackup-s3-pull"` | Service, timer, and `nixbackup.backups` id; the layout unit is `<unitName>-layout`. |
+| `nixbackup.s3Pull.datasetRoot` | string | required (no default) | ZFS dataset root below which `<datasetRoot>/<bucket>/<prefix>` datasets live; non-empty, no leading `/`. |
+| `nixbackup.s3Pull.mountRoot` | string | `"/${config.nixbackup.s3Pull.datasetRoot}"` | Filesystem mount root corresponding to `datasetRoot`. |
+| `nixbackup.s3Pull.sources` | attrs of string | `{ }` | `<volume>` → `<bucket>/<prefix>` remote paths to sync; non-empty when enabled. |
+| `nixbackup.s3Pull.remote.name` | string | `"src"` | rclone remote name (alphanumeric). |
+| `nixbackup.s3Pull.remote.provider` | string | `"Other"` | rclone S3 provider. |
+| `nixbackup.s3Pull.remote.endpoint` | string | required (no default) | S3 endpoint URL. |
+| `nixbackup.s3Pull.remote.region` | string | `""` | Optional S3 region. |
+| `nixbackup.s3Pull.remote.extraEnv` | attrs of string | `{ }` | Extra `RCLONE_CONFIG_<UPPER>_<KEY>` values (e.g. `FORCE_PATH_STYLE = "true"`). |
+| `nixbackup.s3Pull.credentials` | null or submodule | `null` | Plain one-value credential files (`accessKeyIdFile`, `secretAccessKeyFile`) via systemd `LoadCredential`. Exactly one of `credentials`/`environmentFile`. |
+| `nixbackup.s3Pull.environmentFile` | null or string | `null` | Shell-sourceable env file defining the `RCLONE_CONFIG_<UPPER>_*` pair, via `LoadCredential`. |
+| `nixbackup.s3Pull.stateDirectory` | string | `config.nixbackup.s3Pull.unitName` | Relative systemd `StateDirectory=` below `/var/lib/`. |
+| `nixbackup.s3Pull.schedule` | string | `"*-*-* 03:40:00"` | `OnCalendar=` of the timer (`Persistent = true`). |
+| `nixbackup.s3Pull.randomizedDelaySec` | string | `"10min"` | `RandomizedDelaySec=` of the timer. |
+| `nixbackup.s3Pull.runBudgetSeconds` | positive int | `64800` (18 h) | Wall-clock budget; checked per volume and enforced per sync. |
+| `nixbackup.s3Pull.runtimeMaxSec` | string | `"20h"` | systemd `RuntimeMaxSec=`. |
+| `nixbackup.s3Pull.runMinutes` | positive int | `120` | Assumed run time for `nixbackup.backups` until measured. |
+| `nixbackup.s3Pull.retries` | positive int | `4` | Total attempts per volume before recording a failure. |
+| `nixbackup.s3Pull.retrySleepSeconds` | unsigned int | `300` | Sleep between failed attempts. |
+| `nixbackup.s3Pull.transfers` | positive int | `8` | rclone `--transfers`. |
+| `nixbackup.s3Pull.checkers` | positive int | `8` | rclone `--checkers`. |
+| `nixbackup.s3Pull.extraRcloneArgs` | list of string | timeout/contimeout/retries/stats flags | Additional arguments passed to `rclone sync`. |
+| `nixbackup.s3Pull.after` | list of string | `[ ]` | Extra `after` units for the sync service. |
+| `nixbackup.s3Pull.requires` | list of string | `[ ]` | Extra `requires` units for the sync service. |
+| `nixbackup.s3Pull.meter.enable` | bool | `false` | Write Prometheus textfile counters/gauges on each volume sync. |
+| `nixbackup.s3Pull.meter.sourceLabel` | string | `"s3"` | `source` label value in the metrics and `meter.json`. |
+| `nixbackup.s3Pull.meter.textfileDir` | string | `"/var/lib/node-exporter-textfile"` | Directory where the `.prom` file is written atomically. |
+| `nixbackup.s3Pull.meter.fileName` | string | `"${config.nixbackup.s3Pull.unitName}.prom"` | Filename inside `textfileDir` (no `/` or `..`). |
+| `nixbackup.s3Pull.layout.enable` | bool | `true` | Converge `<datasetRoot>` and bucket parents only; never create leaf datasets. |
+| `nixbackup.s3Pull.layout.readmeText` | null or string | `null` | Optional README written to `<mountRoot>/README.md` by the layout unit. |
 
 ### `nixbackup.appReceiver` — `modules/app-receiver.nix`
 
@@ -638,6 +693,7 @@ modules and execute it against mocks. The complete set:
 | `snapperbackup-json-composes-target-path` | The rendered JSON composes `target-path` as `targetPathPrefix/targetSubvolume`, sets `ssh-host`, and emits `target-<tool>-bin` keys without a doubled `-bin-bin` suffix. |
 | `mail-export-first-run` | The job script's generated `mbsyncrc` (with the example's `imap.pipelineDepth`) passes the real isync parser, and its vdirsyncer discover step, fed an answer for the create prompt, creates the local collection and syncs an event from a stand-in server directory. |
 | `mail-export-deletions` | Runs the job script's `mbsyncrc` through the real isync against a Maildir that plays the server: with `mirrorDeletions` an expunged message and a removed folder disappear, a message only flagged as deleted stays with its flag; by default everything stays. |
+| `s3-pull-behaviour` | Executes the rendered `s3Pull` sync script against a real loopback `rclone serve s3` and a mock `zfs`, with a stub `cbkp` (`pull-stats`/`pull-proof`): a clean two-volume sync writes `status.json`, exact `kept/<volume>` counts, the `.prom` meter file, and passes the rendered arrival proof; a partial run (`STORAGE_BACKUP_ONLY`) and a missing leaf dataset fail closed without advancing `lastSuccess`; empty credentials exit 1 with an `ok:false` status; the layout/`ExecCondition` and sync-unit invariants hold, and the fail-closed option assertions (no `cbkpPackage`, empty `sources`, credential exclusivity, `..` in a source, leading `/` in `datasetRoot`) refuse evaluation. |
 
 The checks inspect or execute generated units; they do not create a ZFS pool, a
 BTRFS filesystem, or a container, and do not receive a real stream. The only

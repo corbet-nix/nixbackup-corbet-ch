@@ -86,6 +86,11 @@
         # daily changes plus one independent full copy per month, proven by
         # stamp files for nixbackup.monitor.
         mailExport = ./modules/mail-export.nix;
+
+        # nixbackup.s3Pull: nightly S3-to-ZFS prefix syncs with a wall-clock budget, retries,
+        # fail-closed ZFS parent layout convergence, arrival proof registration (cbkp
+        # pull-proof), and optional Prometheus textfile metering (cbkp pull-stats).
+        s3Pull = ./modules/s3-pull.nix;
       };
 
       # One more module, system-manager only (see its own header for why no
@@ -205,16 +210,23 @@
                 root = "tank/backups";
                 machines = [ "web1" ];
                 mechanisms = {
-                  "streams/zfs" = { readonly = true; machines = true; };
+                  "streams/zfs" = {
+                    readonly = true;
+                    machines = true;
+                  };
                   "s3" = { };
                 };
                 datasets = {
                   "tank/backups" = { };
                   "tank/backups/streams" = { };
-                  "tank/backups/streams/zfs" = { properties.readonly = "on"; };
+                  "tank/backups/streams/zfs" = {
+                    properties.readonly = "on";
+                  };
                   "tank/backups/streams/zfs/web1" = { };
                   "tank/backups/streams/zfs/web1/apps/db" = { };
-                  "tank/backups/streams/zfs/web1/apps/versions" = { properties.readonly = "off"; };
+                  "tank/backups/streams/zfs/web1/apps/versions" = {
+                    properties.readonly = "off";
+                  };
                   "tank/backups/streams/zfs/web2/apps/db" = { };
                   "tank/backups/apps" = { };
                   "tank/backups/s3/bucket" = { };
@@ -227,8 +239,18 @@
                 "tank/backups/streams/zfs/web2/apps/db: web2 is no known machine (web1)"
               ];
             in
-            assert t.mirror { root = "tank/backups"; machine = "web1"; dataset = "tank/apps/db"; } == "tank/backups/streams/zfs/web1/apps/db";
-            assert t.copy { root = "tank/backups"; machine = "mail1"; path = "apps/data/export"; } == "tank/backups/files/mail1/apps/data/export";
+            assert
+              t.mirror {
+                root = "tank/backups";
+                machine = "web1";
+                dataset = "tank/apps/db";
+              } == "tank/backups/streams/zfs/web1/apps/db";
+            assert
+              t.copy {
+                root = "tank/backups";
+                machine = "mail1";
+                path = "apps/data/export";
+              } == "tank/backups/files/mail1/apps/data/export";
             assert !(builtins.tryEval (t.masterPath "tank")).success;
             assert lib.assertMsg (v == expected) "lib.tree.violations: got ${builtins.toJSON v}";
             pkgs.writeText "nixbackup-tree-rule" "ok";
@@ -245,7 +267,10 @@
                     nixbackup.filesPull.jobs.box = {
                       remote = "root@box.example";
                       root = "/data";
-                      paths = [ "system/conf/ssh/ssh_host_ed25519_key" "apps/data/ledger/ledger.jsonl" ];
+                      paths = [
+                        "system/conf/ssh/ssh_host_ed25519_key"
+                        "apps/data/ledger/ledger.jsonl"
+                      ];
                       destination = "/tank/backups/files/box";
                     };
                   }
@@ -254,12 +279,23 @@
               svc = h.config.systemd.services.nixbackup-files-pull-box;
               script = svc.serviceConfig.ExecStart.text; # the script text (writeTextFile keeps it): no import from derivation
             in
-            assert lib.assertMsg (h.config.systemd.timers ? nixbackup-files-pull-box) "filesPull: no timer for the job";
-            assert lib.assertMsg (lib.hasInfix "sha256sum" script && lib.hasInfix "cmp -s" script) "filesPull: the script must compare the remote's sha256 with the copy";
-            assert lib.assertMsg (lib.hasInfix "StrictHostKeyChecking=yes" script) "filesPull: the host key must be pinned, never learned";
-            assert lib.assertMsg (lib.hasInfix "set -euo pipefail" script) "filesPull: a failed step must fail the unit";
+            assert lib.assertMsg (
+              h.config.systemd.timers ? nixbackup-files-pull-box
+            ) "filesPull: no timer for the job";
+            assert lib.assertMsg (
+              lib.hasInfix "sha256sum" script && lib.hasInfix "cmp -s" script
+            ) "filesPull: the script must compare the remote's sha256 with the copy";
+            assert lib.assertMsg (lib.hasInfix "StrictHostKeyChecking=yes" script)
+              "filesPull: the host key must be pinned, never learned";
+            assert lib.assertMsg (lib.hasInfix "set -euo pipefail" script)
+              "filesPull: a failed step must fail the unit";
             assert lib.assertMsg (buildFailsWith self.nixosModules.filesPull {
-              nixbackup.filesPull.jobs.bad = { remote = "r"; root = "/"; paths = [ "../etc/shadow" ]; destination = "/x"; };
+              nixbackup.filesPull.jobs.bad = {
+                remote = "r";
+                root = "/";
+                paths = [ "../etc/shadow" ];
+                destination = "/x";
+              };
             }) "filesPull: a path with .. must be refused";
             pkgs.writeText "nixbackup-files-pull-verifies" "ok";
 
@@ -303,11 +339,19 @@
               svc = h.config.systemd.services.nixbackup-rclone-copy-media;
               example = units.nixbackup-rclone-copy-media;
             in
-            assert lib.assertMsg (h.config.systemd.timers ? nixbackup-rclone-copy-media) "rcloneCopy: no timer for the job";
-            assert lib.assertMsg (!svc.restartIfChanged && !svc.stopIfChanged) "rcloneCopy: a switch must never restart or stop a running copy";
-            assert lib.assertMsg (h.config.nixbackup.rcloneCopy.monitorTargets.rclone-copy-media.paths == [ "/var/lib/nixbackup-rclone-copy/media/verified" ])
-              "rcloneCopy: the monitor target must read the verdict stamp";
-            assert lib.assertMsg (lib.length svc.serviceConfig.LoadCredential == 4) "rcloneCopy: the four values must arrive as systemd credentials";
+            assert lib.assertMsg (
+              h.config.systemd.timers ? nixbackup-rclone-copy-media
+            ) "rcloneCopy: no timer for the job";
+            assert lib.assertMsg (
+              !svc.restartIfChanged && !svc.stopIfChanged
+            ) "rcloneCopy: a switch must never restart or stop a running copy";
+            assert lib.assertMsg (
+              h.config.nixbackup.rcloneCopy.monitorTargets.rclone-copy-media.paths
+              == [ "/var/lib/nixbackup-rclone-copy/media/verified" ]
+            ) "rcloneCopy: the monitor target must read the verdict stamp";
+            assert lib.assertMsg (
+              lib.length svc.serviceConfig.LoadCredential == 4
+            ) "rcloneCopy: the four values must arrive as systemd credentials";
             pkgs.runCommand "nixbackup-check-rclone-copy-behaviour"
               {
                 nativeBuildInputs = [
@@ -642,99 +686,228 @@
           # The stream receiver's forced command (scripts/app-backups/recv-zfs.py), EXECUTED against a stand-in `zfs`: what znapzend
           # asks inside the sender's own subtree runs (and a receive is never mounted, and is stamped), everything else is refused.
           appbackups-zfs-door-stays-in-its-subtree =
-            pkgs.runCommand "nixbackup-check-appbackups-zfs-door" { nativeBuildInputs = [ pkgs.python3 ]; } ''
-              mkdir arrived bin
-              printf '#!/bin/sh\necho "$@" >> calls\n' > bin/zfs && chmod +x bin/zfs
-              export ZFS=$PWD/bin/zfs
-              p=tank/backups/streams/node-a/drbd
-              run() { SSH_ORIGINAL_COMMAND="$1" python3 -I ${./scripts/app-backups/recv-zfs.py} node-a "$p" "$PWD/arrived" 2>/dev/null; }
-              ok() { run "$1" || { echo "FAIL — refused: $1" >&2; exit 1; }; echo "ok   — runs: $1"; }
-              no() { if run "$1"; then echo "FAIL — ran: $1" >&2; exit 1; fi; echo "ok   — refused: $1"; }
-              ok "zfs list -H -o name -t filesystem,volume tank"
-              ok "zfs list -H -o name -t snapshot -s creation -d 1 $p/forgejo"
-              ok "zfs recv -F $p/forgejo"
-              ok "zfs destroy '$p/forgejo@2000-01-01-020000,2000-01-02-020000'"
-              no "zfs recv -u -F tank/backups/streams/node-b/drbd/forgejo"
-              no "zfs destroy $p/forgejo"
-              no "zfs rename $p/forgejo $p/other"
-              no "zfs list tank/backups"
-              no "zfs list $p/x; rm -rf /"
-              no "sh -c id"
-              grep -q -- "^recv -u -F $p/forgejo$" calls || { echo "FAIL — a receive was not made unmounted" >&2; exit 1; }
-              [ -e "arrived/stream-forgejo@node-a" ] || { echo "FAIL — a receive was not stamped" >&2; exit 1; }
-              echo "all assertions held" > $out
-            '';
+            pkgs.runCommand "nixbackup-check-appbackups-zfs-door" { nativeBuildInputs = [ pkgs.python3 ]; }
+              ''
+                mkdir arrived bin
+                printf '#!/bin/sh\necho "$@" >> calls\n' > bin/zfs && chmod +x bin/zfs
+                export ZFS=$PWD/bin/zfs
+                p=tank/backups/streams/node-a/drbd
+                run() { SSH_ORIGINAL_COMMAND="$1" python3 -I ${./scripts/app-backups/recv-zfs.py} node-a "$p" "$PWD/arrived" 2>/dev/null; }
+                ok() { run "$1" || { echo "FAIL — refused: $1" >&2; exit 1; }; echo "ok   — runs: $1"; }
+                no() { if run "$1"; then echo "FAIL — ran: $1" >&2; exit 1; fi; echo "ok   — refused: $1"; }
+                ok "zfs list -H -o name -t filesystem,volume tank"
+                ok "zfs list -H -o name -t snapshot -s creation -d 1 $p/forgejo"
+                ok "zfs recv -F $p/forgejo"
+                ok "zfs destroy '$p/forgejo@2000-01-01-020000,2000-01-02-020000'"
+                no "zfs recv -u -F tank/backups/streams/node-b/drbd/forgejo"
+                no "zfs destroy $p/forgejo"
+                no "zfs rename $p/forgejo $p/other"
+                no "zfs list tank/backups"
+                no "zfs list $p/x; rm -rf /"
+                no "sh -c id"
+                grep -q -- "^recv -u -F $p/forgejo$" calls || { echo "FAIL — a receive was not made unmounted" >&2; exit 1; }
+                [ -e "arrived/stream-forgejo@node-a" ] || { echo "FAIL — a receive was not stamped" >&2; exit 1; }
+                echo "all assertions held" > $out
+              '';
 
           # The receiver's verification (scripts/app-backups/verify.sh), EXECUTED on an S3 copy: an empty bucket (an empty listing) passes,
           # a copy that lacks an object of the listing fails, a missing listing fails.
           appbackups-verify-s3 =
-            pkgs.runCommand "nixbackup-check-appbackups-verify-s3" { nativeBuildInputs = [ pkgs.jq pkgs.findutils pkgs.gnused pkgs.gawk ]; } ''
-              mkdir -p state/arrived empty/.app-backup full/.app-backup none/.app-backup
-              : > empty/.app-backup/source.tsv
-              printf 'a.txt\t1\n' > full/.app-backup/source.tsv
-              printf '[{"id":"s3-empty","kind":"s3","dir":"%s/empty"},{"id":"s3-full","kind":"s3","dir":"%s/full"},{"id":"s3-none","kind":"s3","dir":"%s/none"}]' "$PWD" "$PWD" "$PWD" > items.json
-              for i in empty full none; do date +%s > state/arrived/s3-$i; done
-              bash ${./scripts/app-backups/verify.sh} items.json "$PWD/state" > log 2>&1 || true
-              cat log
-              [ -e state/verified/s3-empty ] || { echo "FAIL — an empty bucket was not verified" >&2; exit 1; }
-              [ -e state/failed/s3-full ] && [ ! -e state/verified/s3-full ] || { echo "FAIL — a copy without its object passed" >&2; exit 1; }
-              [ -e state/failed/s3-none ] || { echo "FAIL — a missing listing passed" >&2; exit 1; }
-              echo "all assertions held" > $out
-            '';
+            pkgs.runCommand "nixbackup-check-appbackups-verify-s3"
+              {
+                nativeBuildInputs = [
+                  pkgs.jq
+                  pkgs.findutils
+                  pkgs.gnused
+                  pkgs.gawk
+                ];
+              }
+              ''
+                mkdir -p state/arrived empty/.app-backup full/.app-backup none/.app-backup
+                : > empty/.app-backup/source.tsv
+                printf 'a.txt\t1\n' > full/.app-backup/source.tsv
+                printf '[{"id":"s3-empty","kind":"s3","dir":"%s/empty"},{"id":"s3-full","kind":"s3","dir":"%s/full"},{"id":"s3-none","kind":"s3","dir":"%s/none"}]' "$PWD" "$PWD" "$PWD" > items.json
+                for i in empty full none; do date +%s > state/arrived/s3-$i; done
+                bash ${./scripts/app-backups/verify.sh} items.json "$PWD/state" > log 2>&1 || true
+                cat log
+                [ -e state/verified/s3-empty ] || { echo "FAIL — an empty bucket was not verified" >&2; exit 1; }
+                [ -e state/failed/s3-full ] && [ ! -e state/verified/s3-full ] || { echo "FAIL — a copy without its object passed" >&2; exit 1; }
+                [ -e state/failed/s3-none ] || { echo "FAIL — a missing listing passed" >&2; exit 1; }
+                echo "all assertions held" > $out
+              '';
 
           # lib.appBackups on a small list with one app of each kind: the generated objects carry what the scripts rely on.
           appbackups-lib-generates =
             let
               g = self.lib.appBackups { inherit lib; } (import ./examples/app-backups.nix);
               cj = lib.findFirst (o: o.kind == "CronJob") null g.source.files.notes;
-              plan = builtins.fromJSON (lib.findFirst (o: o.kind == "ConfigMap") null g.source.files.notes).data."plan.json";
+              plan =
+                builtins.fromJSON
+                  (lib.findFirst (o: o.kind == "ConfigMap") null g.source.files.notes).data."plan.json";
               filters = (builtins.head plan.sources).filters;
             in
-            assert lib.assertMsg (cj != null && cj.spec.jobTemplate.spec.template.spec.securityContext.runAsUser == 3000) "the push runs as the app's uid";
-            assert lib.assertMsg (lib.elem "- /notes.db-wal" filters) "a live database file is excluded from the tree copy";
-            assert lib.assertMsg (lib.elem "+ /pages/" filters && lib.last filters == "- *") "an include brings its directory and closes with - *";
-            assert lib.assertMsg (lib.any (o: o.kind == "CronJob" && o.metadata.name == "fra-pull-photos") g.receiver.objects) "a live bucket gets its pull";
+            assert lib.assertMsg (
+              cj != null && cj.spec.jobTemplate.spec.template.spec.securityContext.runAsUser == 3000
+            ) "the push runs as the app's uid";
+            assert lib.assertMsg (lib.elem "- /notes.db-wal" filters)
+              "a live database file is excluded from the tree copy";
+            assert lib.assertMsg (
+              lib.elem "+ /pages/" filters && lib.last filters == "- *"
+            ) "an include brings its directory and closes with - *";
+            assert lib.assertMsg (lib.any (
+              o: o.kind == "CronJob" && o.metadata.name == "fra-pull-photos"
+            ) g.receiver.objects) "a live bucket gets its pull";
             assert lib.assertMsg (g.host.streams == [ "notes-db" ]) "a live stream reaches the receiver's view";
-            assert lib.assertMsg (builtins.length g.secretsSync == 5) "push key, gateway readers, the receiver readers of photos, of the shared reader papers and of the store bucket are synced";
+            assert lib.assertMsg (builtins.length g.secretsSync == 5)
+              "push key, gateway readers, the receiver readers of photos, of the shared reader papers and of the store bucket are synced";
             # two buckets that share a reader: one key pair at the gateway and at the receiver, the reader's bucket list in the hook's ConfigMap,
             # both pulls read with the one secret; a reader of its own bucket only gets no list (its policy is the one of before)
             assert lib.assertMsg (
               let
-                cm = lib.findFirst (o: o.kind == "ConfigMap" && o.metadata.name == "gw-readers") null g.source.readers.a;
+                cm = lib.findFirst (
+                  o: o.kind == "ConfigMap" && o.metadata.name == "gw-readers"
+                ) null g.source.readers.a;
                 gws = lib.findFirst (x: x.name == "gw-readers") null g.secretsSync;
-                secretOf = n: let c = lib.findFirst (o: o.kind == "CronJob" && o.metadata.name == n) null g.receiver.objects; in
-                  (lib.findFirst (e: e.name == "RCLONE_CONFIG_SRC_ACCESS_KEY_ID") null (builtins.head c.spec.jobTemplate.spec.template.spec.containers).env).valueFrom.secretKeyRef.name;
+                secretOf =
+                  n:
+                  let
+                    c = lib.findFirst (o: o.kind == "CronJob" && o.metadata.name == n) null g.receiver.objects;
+                  in
+                  (lib.findFirst (
+                    e: e.name == "RCLONE_CONFIG_SRC_ACCESS_KEY_ID"
+                  ) null (builtins.head c.spec.jobTemplate.spec.template.spec.containers).env)
+                  .valueFrom.secretKeyRef.name;
               in
-              cm.data."papers.buckets" == "papers\npapers-history\n" && !(cm.data ? "photos.buckets")
-              && gws.keys ? papers_KEY && !(gws.keys ? papers-history_KEY)
+              cm.data."papers.buckets" == "papers\npapers-history\n"
+              && !(cm.data ? "photos.buckets")
+              && gws.keys ? papers_KEY
+              && !(gws.keys ? papers-history_KEY)
               && secretOf "fra-pull-papers" == secretOf "fra-pull-papers-history"
-              && builtins.length (lib.filter (x: x.keys == { access_key = "papers_access_key"; secret_key = "papers_secret_key"; }) g.secretsSync) == 1
+              &&
+                builtins.length (
+                  lib.filter (
+                    x:
+                    x.keys == {
+                      access_key = "papers_access_key";
+                      secret_key = "papers_secret_key";
+                    }
+                  ) g.secretsSync
+                ) == 1
             ) "buckets that share a reader share its one key pair";
             # a store bucket: pulled straight from the store (its endpoint, the public CA), with the bucket's own key, into the store's root;
             # no gateway reader is made for it
             assert lib.assertMsg (
               let
-                cjm = lib.findFirst (o: o.kind == "CronJob" && o.metadata.name == "rented-pull-mail") null g.receiver.objects;
-                env = if cjm == null then [ ] else (builtins.head cjm.spec.jobTemplate.spec.template.spec.containers).env;
+                cjm = lib.findFirst (
+                  o: o.kind == "CronJob" && o.metadata.name == "rented-pull-mail"
+                ) null g.receiver.objects;
+                env =
+                  if cjm == null then [ ] else (builtins.head cjm.spec.jobTemplate.spec.template.spec.containers).env;
                 val = n: (lib.findFirst (e: e.name == n) { value = null; } env).value;
               in
-              cjm != null && val "SRC_CA" == "system" && val "RCLONE_CONFIG_SRC_ENDPOINT" == "https://s3.example.net"
-              && val "RCLONE_CONFIG_SRC_REGION" == "example-1" && val "COMPARE" == "size" && val "DATASET" == "tank/backups/s3/rented/mail"
+              cjm != null
+              && val "SRC_CA" == "system"
+              && val "RCLONE_CONFIG_SRC_ENDPOINT" == "https://s3.example.net"
+              && val "RCLONE_CONFIG_SRC_REGION" == "example-1"
+              && val "COMPARE" == "size"
+              && val "DATASET" == "tank/backups/s3/rented/mail"
             ) "a store bucket gets a direct pull from its store";
-            assert lib.assertMsg (lib.any (x: x.name == "rented-mail-reader" && x.source == "rented-mail.yml" && x.keys == { access_key = "access_key_id"; secret_key = "secret_access_key"; }) g.secretsSync)
-              "a store bucket's reader comes from its own key file";
-            assert lib.assertMsg (lib.all (x: !(x.keys ? mail_access_key)) g.secretsSync) "no gateway reader is made for a store bucket";
-            assert lib.assertMsg (lib.any (h: h.dataset == "tank/backups/s3/rented/mail" && h.mount == "/mnt/s3-backup/rented/mail") g.host.buckets) "the receiver makes the store bucket's dataset";
-            assert lib.assertMsg (lib.any (v: v.id == "s3-mail" && v.dir == "/mnt/s3-backup/rented/mail") g.verifyItems) "the store bucket's copy is verified like every bucket";
-            assert lib.assertMsg (
-              let
-                refused = apps: !(builtins.tryEval (builtins.deepSeq (self.lib.appBackups { inherit lib; } { inherit apps; inherit ((import ./examples/app-backups.nix)) site; }).apps true)).success;
-              in
-              refused { x = { state = "live"; buckets = [{ slot = "a"; store = "rented"; bucket = "x"; key = { file = "f"; id = "i"; secret = "s"; }; }]; }; }
-              && refused { x = { state = "live"; buckets = [{ store = "rented"; bucket = "x"; }]; }; }
-              && refused { x = { state = "live"; buckets = [{ store = "nowhere"; bucket = "x"; key = { file = "f"; id = "i"; secret = "s"; }; }]; }; }
-              && refused { x = { state = "live"; buckets = [{ store = "rented"; bucket = "x"; reader = "y"; key = { file = "f"; id = "i"; secret = "s"; }; }]; }; }
-            ) "a bucket with both slot and store, a store bucket without its key or with a shared reader, or an unknown store is refused";
+            assert lib.assertMsg (lib.any (
+              x:
+              x.name == "rented-mail-reader"
+              && x.source == "rented-mail.yml"
+              &&
+                x.keys == {
+                  access_key = "access_key_id";
+                  secret_key = "secret_access_key";
+                }
+            ) g.secretsSync) "a store bucket's reader comes from its own key file";
+            assert lib.assertMsg (lib.all (
+              x: !(x.keys ? mail_access_key)
+            ) g.secretsSync) "no gateway reader is made for a store bucket";
+            assert lib.assertMsg (lib.any (
+              h: h.dataset == "tank/backups/s3/rented/mail" && h.mount == "/mnt/s3-backup/rented/mail"
+            ) g.host.buckets) "the receiver makes the store bucket's dataset";
+            assert lib.assertMsg (lib.any (
+              v: v.id == "s3-mail" && v.dir == "/mnt/s3-backup/rented/mail"
+            ) g.verifyItems) "the store bucket's copy is verified like every bucket";
+            assert lib.assertMsg
+              (
+                let
+                  refused =
+                    apps:
+                    !(builtins.tryEval (
+                      builtins.deepSeq
+                        (self.lib.appBackups { inherit lib; } {
+                          inherit apps;
+                          inherit ((import ./examples/app-backups.nix)) site;
+                        }).apps
+                        true
+                    )).success;
+                in
+                refused {
+                  x = {
+                    state = "live";
+                    buckets = [
+                      {
+                        slot = "a";
+                        store = "rented";
+                        bucket = "x";
+                        key = {
+                          file = "f";
+                          id = "i";
+                          secret = "s";
+                        };
+                      }
+                    ];
+                  };
+                }
+                && refused {
+                  x = {
+                    state = "live";
+                    buckets = [
+                      {
+                        store = "rented";
+                        bucket = "x";
+                      }
+                    ];
+                  };
+                }
+                && refused {
+                  x = {
+                    state = "live";
+                    buckets = [
+                      {
+                        store = "nowhere";
+                        bucket = "x";
+                        key = {
+                          file = "f";
+                          id = "i";
+                          secret = "s";
+                        };
+                      }
+                    ];
+                  };
+                }
+                && refused {
+                  x = {
+                    state = "live";
+                    buckets = [
+                      {
+                        store = "rented";
+                        bucket = "x";
+                        reader = "y";
+                        key = {
+                          file = "f";
+                          id = "i";
+                          secret = "s";
+                        };
+                      }
+                    ];
+                  };
+                }
+              )
+              "a bucket with both slot and store, a store bucket without its key or with a shared reader, or an unknown store is refused";
             assert lib.assertMsg (!(g.source.files ? declared-app)) "a declared app generates nothing";
             pkgs.writeText "nixbackup-check-appbackups-lib" "all assertions held\n";
 
@@ -744,13 +917,17 @@
           backup-proofs =
             let
               names = c: builtins.attrNames c.config.systemd.services;
-              bare = lib.nixosSystem { inherit system; modules = [ bareStubs ]; };
+              bare = lib.nixosSystem {
+                inherit system;
+                modules = [ bareStubs ];
+              };
               notJobs = {
                 app-backups-layout = "creates the copies' datasets and the stream parents (no data moves)";
                 "app-backups-seed@" = "one-off seed of a bucket copy from local trees; its pull is the job";
                 nixbackup-autobootstrap = "seeds missing znapzend destinations for the jobs that own them";
                 nixbackup-destinations = "re-asserts receive-destination properties";
                 nixbackup-monitor = "the monitor itself (reads the stamps)";
+                nixbackup-s3-pull-layout = "converges the parent ZFS datasets of s3Pull (no data moves)";
                 nixbackup-snapper-backup-reapply = "re-applies snapper's configuration";
                 nixbackup-local-snapshots = "snapshots in place on the source; the copy is btrbkPull's job";
               };
@@ -758,36 +935,146 @@
               pending = {
                 btrbk-nixbackup = "btrbkPush: no user in the fleet (the last one left btrfs); its proof (the target's newest received snapshot, read over ssh) comes with its next user";
               };
-              unregistered = h:
-                let reg = map (e: e.unit) (lib.attrValues h.config.nixbackup.backups); in
-                lib.filter (u: !(lib.elem u reg) && !(lib.hasPrefix "backup-proof-" u) && !(notJobs ? ${u}) && !(pending ? ${u}))
-                  (lib.subtractLists (names bare) (names h));
+              unregistered =
+                h:
+                let
+                  reg = map (e: e.unit) (lib.attrValues h.config.nixbackup.backups);
+                in
+                lib.filter (
+                  u: !(lib.elem u reg) && !(lib.hasPrefix "backup-proof-" u) && !(notJobs ? ${u}) && !(pending ? ${u})
+                ) (lib.subtractLists (names bare) (names h));
               withStray = lib.nixosSystem {
                 inherit system;
-                modules = lib.attrValues self.nixosModules ++ [ ./modules/snapper-backup.nix ./examples/host/configuration.nix
-                  { systemd.services.nixbackup-stray.script = "true"; } ];
+                modules = lib.attrValues self.nixosModules ++ [
+                  ./modules/snapper-backup.nix
+                  ./examples/host/configuration.nix
+                  { systemd.services.nixbackup-stray.script = "true"; }
+                ];
               };
-              evaluates = m: (builtins.tryEval (builtins.seq (builtins.unsafeDiscardStringContext
-                (lib.nixosSystem { inherit system; modules = [ self.nixosModules.zvolPush bareStubs m ]; }).config.system.build.toplevel.drvPath) true)).success;
+              evaluates =
+                m:
+                (builtins.tryEval (
+                  builtins.seq (builtins.unsafeDiscardStringContext
+                    (lib.nixosSystem {
+                      inherit system;
+                      modules = [
+                        self.nixosModules.zvolPush
+                        bareStubs
+                        m
+                      ];
+                    }).config.system.build.toplevel.drvPath
+                  ) true
+                )).success;
               proof = pkgs.writeShellScript "proof" "true";
-              job = extra: { systemd.services.j = { script = "true"; } // extra; };
+              job = extra: {
+                systemd.services.j = {
+                  script = "true";
+                }
+                // extra;
+              };
             in
-            assert unregistered host == [ ] || throw "backup-proofs: units of the nixbackup modules that are not registered in nixbackup.backups: ${toString (unregistered host)}";
-            assert unregistered withStray == [ "nixbackup-stray" ] || throw "backup-proofs: an unregistered unit went unnoticed";
-            assert host.config.systemd.services.zvol-push-notes-db.unitConfig.OnSuccess == [ "backup-proof-zvol-push-notes-db.service" ];
+            assert
+              unregistered host == [ ]
+              || throw "backup-proofs: units of the nixbackup modules that are not registered in nixbackup.backups: ${toString (unregistered host)}";
+            assert
+              unregistered withStray == [ "nixbackup-stray" ]
+              || throw "backup-proofs: an unregistered unit went unnoticed";
+            assert
+              host.config.systemd.services.zvol-push-notes-db.unitConfig.OnSuccess
+              == [ "backup-proof-zvol-push-notes-db.service" ];
             assert host.config.nixbackup.monitor.targets.proof-zvol-push-notes-db.maxAgeHours == 24; # the period of a daily timer
             assert host.config.nixbackup.monitor.targets.proof-zvol-push-notes-db.runtimeDefaultSeconds == 300; # runMinutes until measured
-            assert evaluates (job { startAt = "*-*-* 02:00:00 Europe/Zurich"; } // { nixbackup.backups.j = { unit = "j"; inherit proof; runMinutes = 1; }; });
-            assert !evaluates (job { startAt = "daily"; } // { nixbackup.backups.j = { unit = "j"; runMinutes = 1; }; });
-            assert !evaluates (job { } // { nixbackup.backups.j = { unit = "j"; inherit proof; runMinutes = 1; }; });
-            assert evaluates (job { startAt = "*-*-01 02:00:00"; } // { nixbackup.backups.j = { unit = "j"; inherit proof; runMinutes = 1; }; });
-            assert !evaluates (job { startAt = "quarterly"; } // { nixbackup.backups.j = { unit = "j"; inherit proof; runMinutes = 1; }; });
-            assert evaluates (job { } // { nixbackup.backups.j = { unit = "j"; inherit proof; runMinutes = 1; schedule = "daily"; boundBy = "the arrival of a set"; }; });
+            assert evaluates (
+              job { startAt = "*-*-* 02:00:00 Europe/Zurich"; }
+              // {
+                nixbackup.backups.j = {
+                  unit = "j";
+                  inherit proof;
+                  runMinutes = 1;
+                };
+              }
+            );
+            assert
+              !evaluates (
+                job { startAt = "daily"; }
+                // {
+                  nixbackup.backups.j = {
+                    unit = "j";
+                    runMinutes = 1;
+                  };
+                }
+              );
+            assert
+              !evaluates (
+                job { }
+                // {
+                  nixbackup.backups.j = {
+                    unit = "j";
+                    inherit proof;
+                    runMinutes = 1;
+                  };
+                }
+              );
+            assert evaluates (
+              job { startAt = "*-*-01 02:00:00"; }
+              // {
+                nixbackup.backups.j = {
+                  unit = "j";
+                  inherit proof;
+                  runMinutes = 1;
+                };
+              }
+            );
+            assert
+              !evaluates (
+                job { startAt = "quarterly"; }
+                // {
+                  nixbackup.backups.j = {
+                    unit = "j";
+                    inherit proof;
+                    runMinutes = 1;
+                  };
+                }
+              );
+            assert evaluates (
+              job { }
+              // {
+                nixbackup.backups.j = {
+                  unit = "j";
+                  inherit proof;
+                  runMinutes = 1;
+                  schedule = "daily";
+                  boundBy = "the arrival of a set";
+                };
+              }
+            );
             # a continuous job: no timer of its own, the proof unit's timer every `every` seconds, no OnSuccess
-            assert (let c = (lib.nixosSystem { inherit system; modules = [ self.nixosModules.backups bareStubs
-                (job { } // { nixbackup.backups.j = { unit = "j"; inherit proof; runMinutes = 1; every = 3600; }; }) ]; }).config; in
-              c.systemd.timers.backup-proof-j.timerConfig.OnUnitActiveSec == "3600" && !(c.systemd.services.j.unitConfig ? OnSuccess)
-              && c.systemd.services.backup-proof-j.serviceConfig.SuccessExitStatus == "1");
+            assert (
+              let
+                c =
+                  (lib.nixosSystem {
+                    inherit system;
+                    modules = [
+                      self.nixosModules.backups
+                      bareStubs
+                      (
+                        job { }
+                        // {
+                          nixbackup.backups.j = {
+                            unit = "j";
+                            inherit proof;
+                            runMinutes = 1;
+                            every = 3600;
+                          };
+                        }
+                      )
+                    ];
+                  }).config;
+              in
+              c.systemd.timers.backup-proof-j.timerConfig.OnUnitActiveSec == "3600"
+              && !(c.systemd.services.j.unitConfig ? OnSuccess)
+              && c.systemd.services.backup-proof-j.serviceConfig.SuccessExitStatus == "1"
+            );
             pkgs.writeText "nixbackup-backup-proofs" "ok";
 
           destinations-enforce-invariants = assertScript "destinations" units.nixbackup-destinations.script [
@@ -1044,41 +1331,63 @@
                   bareStubs
                   {
                     nixbackup.textfileDir = "/tmp/nbr-textfile";
-                    systemd.services.j = { script = "true"; startAt = "*-*-* 02:00:00"; };
-                    nixbackup.backups.j = { unit = "j"; runMinutes = 5; proof = pkgs.writeShellScript "proof" "[ -e /tmp/nbr-ok ]"; };
+                    systemd.services.j = {
+                      script = "true";
+                      startAt = "*-*-* 02:00:00";
+                    };
+                    nixbackup.backups.j = {
+                      unit = "j";
+                      runMinutes = 5;
+                      proof = pkgs.writeShellScript "proof" "[ -e /tmp/nbr-ok ]";
+                    };
                   }
                 ];
               };
             in
             pkgs.runCommand "nixbackup-check-backup-proof-readings"
-              (let sc = mini.config.systemd.services.backup-proof-j.serviceConfig; in {
-                cond = lib.removePrefix "+" sc.ExecCondition; run = sc.ExecStart; post = lib.removePrefix "+" sc.ExecStopPost;
-              }) ''
-              mkdir -p bin /tmp/nbr-textfile /tmp/nbr-state
-              # the job's properties as systemd reports them after a oneshot whose first command is its main one: the main
-              # process's start is stamped at the fork, 869 us BEFORE the run's InactiveExit; it exits 10 s later. MAIN_EXIT overrides the exit
-              printf '#!/bin/sh\ncase "$3" in ConditionResult) echo yes ;; InactiveExitTimestampMonotonic) echo 112188313518 ;; ExecMainStartTimestampMonotonic) echo 112188312649 ;; ExecMainExitTimestampMonotonic) echo "''${MAIN_EXIT:-112198480000}" ;; InactiveExitTimestamp) date -d "-1 minute" ;; esac\n' > bin/systemctl
-              chmod +x bin/systemctl
-              for x in cond run post; do sed -e 's|/var/lib/nixbackup/proofs|/tmp/nbr-state|g' -e 's|/run/nixbackup-proof-|/tmp/nbr-state/start-|g' "''${!x}" > $x.sh; done
-              unit() { bash cond.sh || return 0; if bash run.sh; then SERVICE_RESULT=success bash post.sh; return 0; else SERVICE_RESULT=exit-code bash post.sh; return 1; fi; }
-              export PATH="$PWD/bin:${lib.makeBinPath [ pkgs.coreutils pkgs.bash pkgs.gnused pkgs.gnugrep ]}"
-              f=/tmp/nbr-textfile/nixbackup-proof-j.prom
-              touch /tmp/nbr-ok
-              unit > out.txt 2>&1 || { echo "FAIL — a passing proof failed"; cat out.txt; exit 1; }
-              if grep -q '^corbet_backup_proof_last_failure' $f; then echo "FAIL — a failure without one"; cat $f; exit 1; fi
-              grep -q '^corbet_backup_proof_deadline_seconds{backup="j",unit="j"} 864[0-9][0-9]$' $f || { echo "FAIL — the limit is not period + measured run"; cat $f; exit 1; }
-              last=$(sed -n 's/^corbet_backup_proof_last_success_timestamp_seconds{backup="j",unit="j"} //p' $f)
-              [ -n "$last" ] || { echo "FAIL — no last success"; cat $f; exit 1; }
-              rm /tmp/nbr-ok
-              if unit > out.txt 2>&1; then echo "FAIL — a failing proof passed"; exit 1; fi
-              grep -q '^corbet_backup_proof_last_failure_timestamp_seconds{backup="j",unit="j"} [0-9]*$' $f || { echo "FAIL — no last failure"; cat $f; exit 1; }
-              grep -q "^corbet_backup_proof_last_success_timestamp_seconds{backup=\"j\",unit=\"j\"} $last$" $f || { echo "FAIL — the last pass was not kept"; cat $f; exit 1; }
-              # a run that ExecCondition stopped: the main process values are the previous run's, its exit lies before this run began
-              touch /tmp/nbr-ok
-              if MAIN_EXIT=112100000000 bash cond.sh > out.txt 2>&1; then echo "FAIL — a run without its main process was proven"; exit 1; fi
-              grep -q 'did not run its main process' out.txt || { echo "FAIL — the skip does not say why"; cat out.txt; exit 1; }
-              echo "a pass writes its time and the limit; a failure writes its time and keeps the last pass; a main process stamped before the run's start is this run's; a run without one is skipped" > $out
-            '';
+              (
+                let
+                  sc = mini.config.systemd.services.backup-proof-j.serviceConfig;
+                in
+                {
+                  cond = lib.removePrefix "+" sc.ExecCondition;
+                  run = sc.ExecStart;
+                  post = lib.removePrefix "+" sc.ExecStopPost;
+                }
+              )
+              ''
+                mkdir -p bin /tmp/nbr-textfile /tmp/nbr-state
+                # the job's properties as systemd reports them after a oneshot whose first command is its main one: the main
+                # process's start is stamped at the fork, 869 us BEFORE the run's InactiveExit; it exits 10 s later. MAIN_EXIT overrides the exit
+                printf '#!/bin/sh\ncase "$3" in ConditionResult) echo yes ;; InactiveExitTimestampMonotonic) echo 112188313518 ;; ExecMainStartTimestampMonotonic) echo 112188312649 ;; ExecMainExitTimestampMonotonic) echo "''${MAIN_EXIT:-112198480000}" ;; InactiveExitTimestamp) date -d "-1 minute" ;; esac\n' > bin/systemctl
+                chmod +x bin/systemctl
+                for x in cond run post; do sed -e 's|/var/lib/nixbackup/proofs|/tmp/nbr-state|g' -e 's|/run/nixbackup-proof-|/tmp/nbr-state/start-|g' "''${!x}" > $x.sh; done
+                unit() { bash cond.sh || return 0; if bash run.sh; then SERVICE_RESULT=success bash post.sh; return 0; else SERVICE_RESULT=exit-code bash post.sh; return 1; fi; }
+                export PATH="$PWD/bin:${
+                  lib.makeBinPath [
+                    pkgs.coreutils
+                    pkgs.bash
+                    pkgs.gnused
+                    pkgs.gnugrep
+                  ]
+                }"
+                f=/tmp/nbr-textfile/nixbackup-proof-j.prom
+                touch /tmp/nbr-ok
+                unit > out.txt 2>&1 || { echo "FAIL — a passing proof failed"; cat out.txt; exit 1; }
+                if grep -q '^corbet_backup_proof_last_failure' $f; then echo "FAIL — a failure without one"; cat $f; exit 1; fi
+                grep -q '^corbet_backup_proof_deadline_seconds{backup="j",unit="j"} 864[0-9][0-9]$' $f || { echo "FAIL — the limit is not period + measured run"; cat $f; exit 1; }
+                last=$(sed -n 's/^corbet_backup_proof_last_success_timestamp_seconds{backup="j",unit="j"} //p' $f)
+                [ -n "$last" ] || { echo "FAIL — no last success"; cat $f; exit 1; }
+                rm /tmp/nbr-ok
+                if unit > out.txt 2>&1; then echo "FAIL — a failing proof passed"; exit 1; fi
+                grep -q '^corbet_backup_proof_last_failure_timestamp_seconds{backup="j",unit="j"} [0-9]*$' $f || { echo "FAIL — no last failure"; cat $f; exit 1; }
+                grep -q "^corbet_backup_proof_last_success_timestamp_seconds{backup=\"j\",unit=\"j\"} $last$" $f || { echo "FAIL — the last pass was not kept"; cat $f; exit 1; }
+                # a run that ExecCondition stopped: the main process values are the previous run's, its exit lies before this run began
+                touch /tmp/nbr-ok
+                if MAIN_EXIT=112100000000 bash cond.sh > out.txt 2>&1; then echo "FAIL — a run without its main process was proven"; exit 1; fi
+                grep -q 'did not run its main process' out.txt || { echo "FAIL — the skip does not say why"; cat out.txt; exit 1; }
+                echo "a pass writes its time and the limit; a failure writes its time and keeps the last pass; a main process stamped before the run's start is this run's; a run without one is skipped" > $out
+              '';
 
           monitor-proof-row-pending-and-measured-limit =
             let
@@ -1113,7 +1422,15 @@
                 echo 'mockcurl() { echo "$*" >> "$PUSHLOG"; return 0; }' > ./prelude.sh
                 sed -e 's|curl -sf -g|mockcurl|' "$scriptPath" > ./body.sh
                 cat ./prelude.sh ./body.sh > ./run.sh
-                export PATH="${lib.makeBinPath [ pkgs.coreutils pkgs.gnused pkgs.gnugrep pkgs.gawk pkgs.bash ]}"
+                export PATH="${
+                  lib.makeBinPath [
+                    pkgs.coreutils
+                    pkgs.gnused
+                    pkgs.gnugrep
+                    pkgs.gawk
+                    pkgs.bash
+                  ]
+                }"
                 export PUSHLOG=$PWD/push.log
                 row() { : > push.log; bash ./run.sh > out.txt 2> err.txt || { cat err.txt; exit 1; }; cat push.log; }
                 rm -f /tmp/nbp-stamp /tmp/nbp-runtime
@@ -1219,7 +1536,15 @@
                         unit = "fake.service";
                         patterns = [ "cannot send" ];
                         since = {
-                          weekdays = [ "Mon" "Tue" "Wed" "Thu" "Fri" "Sat" "Sun" ];
+                          weekdays = [
+                            "Mon"
+                            "Tue"
+                            "Wed"
+                            "Thu"
+                            "Fri"
+                            "Sat"
+                            "Sun"
+                          ];
                           atHour = 1;
                           atMinute = 0;
                           slackHours = 7;
@@ -1684,13 +2009,20 @@
           #     directory with the real vdirsyncer.
           mail-export-first-run =
             let
-              scriptPath = builtins.head (lib.splitString " " host.config.systemd.services.nixbackup-mail-export-daily.serviceConfig.ExecStart);
+              scriptPath = builtins.head (
+                lib.splitString " " host.config.systemd.services.nixbackup-mail-export-daily.serviceConfig.ExecStart
+              );
               proofDaily = host.config.nixbackup.backups.mail-export-daily.proof;
               proofFull = host.config.nixbackup.backups.mail-export-full.proof;
             in
             pkgs.runCommand "nixbackup-check-mail-export-first-run"
               {
-                nativeBuildInputs = [ pkgs.isync pkgs.vdirsyncer pkgs.gawk pkgs.coreutils ];
+                nativeBuildInputs = [
+                  pkgs.isync
+                  pkgs.vdirsyncer
+                  pkgs.gawk
+                  pkgs.coreutils
+                ];
                 inherit scriptPath proofDaily proofFull;
               }
               ''
@@ -1796,18 +2128,30 @@
                         dav.baseUrl = "https://mail.example.org/dav/";
                         passwordFile = "/run/secrets/mail-export-password";
                         accounts.alice = { };
-                        imap.excludeMailboxes = [ "Shared Folders" "Shared Folders/*" ];
+                        imap.excludeMailboxes = [
+                          "Shared Folders"
+                          "Shared Folders/*"
+                        ];
                         mirrorDeletions = mirror;
                       };
                     }
                   ];
                 };
               scriptOf =
-                mirror: builtins.head (lib.splitString " " (variant mirror).config.systemd.services.nixbackup-mail-export-daily.serviceConfig.ExecStart);
+                mirror:
+                builtins.head (
+                  lib.splitString " " (variant mirror)
+                  .config.systemd.services.nixbackup-mail-export-daily.serviceConfig.ExecStart
+                );
             in
             pkgs.runCommand "nixbackup-check-mail-export-deletions"
               {
-                nativeBuildInputs = [ pkgs.isync pkgs.gawk pkgs.coreutils pkgs.findutils ];
+                nativeBuildInputs = [
+                  pkgs.isync
+                  pkgs.gawk
+                  pkgs.coreutils
+                  pkgs.findutils
+                ];
                 mirrorScript = scriptOf true;
                 keepScript = scriptOf false;
               }
@@ -1857,6 +2201,250 @@
                 }
                 run_case mirror "$mirrorScript" 1
                 run_case keep "$keepScript" 0
+                echo ok > $out
+              '';
+
+          # s3Pull, by BEHAVIOUR: the rendered sync script runs against a real loopback
+          # `rclone serve s3` and a mock zfs (list/get only, backed by a dataset list) with a stub
+          # cbkp implementing pull-stats (via jq) and pull-proof. A clean run syncs both volumes,
+          # writes status.json/kept/.prom and passes the arrival proof; a partial run and a
+          # missing leaf dataset fail closed without advancing lastSuccess; empty credentials
+          # exit 1 with an ok:false status. Negative eval assertions pin the fail-closed options.
+          s3-pull-behaviour =
+            let
+              stubCbkp = pkgs.writeShellScriptBin "cbkp" ''
+                case "''${1:-}" in
+                  pull-stats)
+                    file="''${2:--}"
+                    jq -c 'select(.stats != null) | {bytes: (.stats.bytes // 0), seen: ((.stats.checks // 0) + (.stats.transfers // 0)), kept: (((.stats.checks // 0) + (.stats.transfers // 0)) - (.stats.deletes // 0))} | "\(.bytes) \(.seen) \(.kept)"' -r "$file" 2>/dev/null || echo "0 0 0"
+                    ;;
+                  pull-proof)
+                    [ -n "''${STATE_DIR:-}" ] && [ -n "''${VOLUMES:-}" ] || exit 1
+                    [ -n "''${1:-}" ] || exit 1
+                    start=$2
+                    [ -f "$STATE_DIR/status.json" ] || exit 1
+                    ok=$(jq -r '.ok' "$STATE_DIR/status.json")
+                    partial=$(jq -r '.partial' "$STATE_DIR/status.json")
+                    last=$(jq -r '.lastSuccess // 0' "$STATE_DIR/status.json")
+                    [ "$ok" = true ] && [ "$partial" = false ] && [ "$last" -ge "$start" ] || exit 1
+                    for pair in $VOLUMES; do
+                      vol=''${pair%%=*}; dir=''${pair#*=}
+                      kept="$STATE_DIR/kept/$vol"
+                      [ -f "$kept" ] || exit 1
+                      [ "$(stat -c %Y "$kept")" -ge "$start" ] || exit 1
+                      n=$(find "$dir" -type f 2>/dev/null | wc -l)
+                      [ "$(cat "$kept")" = "$n" ] || exit 1
+                    done
+                    exit 0
+                    ;;
+                  *) exit 1 ;;
+                esac
+              '';
+              h = lib.nixosSystem {
+                inherit system;
+                modules = [
+                  self.nixosModules.s3Pull
+                  bareStubs
+                  {
+                    nixbackup.s3Pull = {
+                      enable = true;
+                      cbkpPackage = stubCbkp;
+                      datasetRoot = "tank/backups/s3/store";
+                      mountRoot = "/nonexistent/mnt";
+                      sources = {
+                        vol-a = "bucket/vol-a";
+                        vol-b = "bucket/vol-b";
+                      };
+                      remote = {
+                        name = "store";
+                        endpoint = "http://127.0.0.1:18099";
+                        region = "example-1";
+                        extraEnv = {
+                          FORCE_PATH_STYLE = "true";
+                        };
+                      };
+                      credentials = {
+                        accessKeyIdFile = "/run/secrets/s3-pull/access-key-id";
+                        secretAccessKeyFile = "/run/secrets/s3-pull/secret-access-key";
+                      };
+                      retrySleepSeconds = 0;
+                      retries = 2;
+                      meter = {
+                        enable = true;
+                        sourceLabel = "store";
+                      };
+                      stateDirectory = "nixbackup-s3-pull-test";
+                    };
+                  }
+                ];
+              };
+              svc = h.config.systemd.services.nixbackup-s3-pull;
+              layoutSvc = h.config.systemd.services.nixbackup-s3-pull-layout;
+              validBase = {
+                enable = true;
+                cbkpPackage = stubCbkp;
+                datasetRoot = "tank/backups/s3/store";
+                sources = {
+                  vol-a = "bucket/vol-a";
+                };
+                remote = {
+                  endpoint = "https://s3.example.org";
+                };
+                credentials = {
+                  accessKeyIdFile = "/run/secrets/s3-pull/access-key-id";
+                  secretAccessKeyFile = "/run/secrets/s3-pull/secret-access-key";
+                };
+              };
+            in
+            assert lib.assertMsg (h.config.systemd.timers ? nixbackup-s3-pull) "s3Pull: no timer for the job";
+            assert lib.assertMsg (
+              layoutSvc.serviceConfig.ExecCondition != null
+              && lib.hasInfix "systemctl is-active --quiet" layoutSvc.serviceConfig.ExecCondition
+              && lib.hasInfix "'! " layoutSvc.serviceConfig.ExecCondition
+            ) "s3Pull: the layout unit must skip while the sync unit is active";
+            assert lib.assertMsg (
+              svc.serviceConfig.Type == "exec"
+              && !svc.restartIfChanged
+              && !svc.stopIfChanged
+              && svc.serviceConfig.Nice == 19
+              && svc.serviceConfig.IOSchedulingClass == "idle"
+            ) "s3Pull: the sync unit must be Type=exec, never restarted/stopped on switch, nice 19, IO idle";
+            assert lib.assertMsg (
+              h.config.nixbackup.backups ? nixbackup-s3-pull
+            ) "s3Pull: arrival proof not registered";
+            assert lib.assertMsg (buildFailsWith self.nixosModules.s3Pull {
+              nixbackup.s3Pull = validBase // {
+                cbkpPackage = null;
+              };
+            }) "s3Pull: cbkpPackage = null must be refused";
+            assert lib.assertMsg (buildFailsWith self.nixosModules.s3Pull {
+              nixbackup.s3Pull = validBase // {
+                sources = { };
+              };
+            }) "s3Pull: empty sources must be refused";
+            assert lib.assertMsg (buildFailsWith self.nixosModules.s3Pull {
+              nixbackup.s3Pull = validBase // {
+                credentials = null;
+              };
+            }) "s3Pull: neither credentials nor environmentFile must be refused";
+            assert lib.assertMsg (buildFailsWith self.nixosModules.s3Pull {
+              nixbackup.s3Pull = validBase // {
+                environmentFile = "/run/secrets/s3-pull/env";
+              };
+            }) "s3Pull: both credentials and environmentFile must be refused";
+            assert lib.assertMsg (buildFailsWith self.nixosModules.s3Pull {
+              nixbackup.s3Pull = validBase // {
+                sources = {
+                  vol-a = "bucket/../vol-a";
+                };
+              };
+            }) "s3Pull: a remote path with .. must be refused";
+            assert lib.assertMsg (buildFailsWith self.nixosModules.s3Pull {
+              nixbackup.s3Pull = validBase // {
+                datasetRoot = "/tank/backups/s3/store";
+              };
+            }) "s3Pull: a leading / in datasetRoot must be refused";
+            pkgs.runCommand "nixbackup-check-s3-pull-behaviour"
+              {
+                nativeBuildInputs = [
+                  pkgs.rclone
+                  pkgs.coreutils
+                  pkgs.gnused
+                  pkgs.gnugrep
+                  pkgs.findutils
+                  pkgs.jq
+                ];
+                job = "${svc.serviceConfig.ExecStart}";
+                proof = "${h.config.nixbackup.backups.nixbackup-s3-pull.proof}";
+              }
+              ''
+                export HOME=$PWD
+                fail() { echo "FAIL - $*" >&2; exit 1; }
+
+                # the served bucket: two prefixes, written as plain trees and uploaded with rclone
+                mkdir -p plain/vol-a plain/vol-b served/bucket cred state-bin state "''${PWD}/state"
+                echo "alpha one" > plain/vol-a/one.txt
+                echo "alpha two" > plain/vol-a/two.txt
+                echo "beta one" > plain/vol-b/one.txt
+                export RCLONE_CONFIG=/dev/null
+                rclone copy plain/vol-a "$PWD/served/bucket/vol-a" -q
+                rclone copy plain/vol-b "$PWD/served/bucket/vol-b" -q
+                rclone serve s3 --auth-key exampleaccesskey,examplesecretkey0123456789 --addr 127.0.0.1:18099 --dir-cache-time 0s served > serve.log 2>&1 &
+                serve_pid=$!
+                for _ in $(seq 100); do (exec 3<>/dev/tcp/127.0.0.1/18099) 2>/dev/null && break; sleep 0.1; done
+
+                # a mock zfs: dataset existence from a list file (one per line), get returns a fixed size
+                mkdir -p mockbin
+                cat > mockbin/zfs <<'MOCK'
+                #!${pkgs.bash}/bin/bash
+                case "$1" in
+                  list)
+                    for ds; do :; done
+                    [ -n "$MOCK_DATASETS" ] && grep -qx -- "$ds" "$MOCK_DATASETS"
+                    ;;
+                  get) echo 4096 ;;
+                  *) exit 0 ;;
+                esac
+                MOCK
+                chmod +x mockbin/zfs
+
+                printf 'exampleaccesskey\n' > cred/access-key-id
+                printf 'examplesecretkey0123456789\n' > cred/secret-access-key
+                printf '%s\n' "tank/backups/s3/store" "tank/backups/s3/store/bucket" "tank/backups/s3/store/bucket/vol-a" "tank/backups/s3/store/bucket/vol-b" > datasets.txt
+
+                sed -e "s|/nonexistent/mnt|$PWD/mnt|g" -e "s|/var/lib/node-exporter-textfile|$PWD/textfile|g" -e "s|${h.config.nixbackup.s3Pull.zfsPackage}|$PWD/mockbin|g" "$job" > job.sh
+                sed -e "s|/var/lib/nixbackup-s3-pull-test|$PWD/state|g" -e "s|/nonexistent/mnt|$PWD/mnt|g" "$proof" > proof.sh
+                chmod +x proof.sh
+
+                run_job() {
+                  env -i HOME="$PWD" PATH="$PWD/mockbin:$PATH" MOCK_DATASETS="$PWD/datasets.txt" \
+                    STATE_DIRECTORY="$PWD/state" CREDENTIALS_DIRECTORY="$PWD/cred" \
+                    STORAGE_BACKUP_ONLY="''${STORAGE_BACKUP_ONLY:-}" \
+                    ${pkgs.bash}/bin/bash job.sh > job.log 2>&1
+                }
+                cp datasets.txt datasets-all.txt
+
+                # 1. a clean sync of two volumes
+                run_job || { cat job.log >&2; fail "the clean sync failed"; }
+                diff -r plain/vol-a mnt/bucket/vol-a || fail "vol-a differs from the served tree"
+                diff -r plain/vol-b mnt/bucket/vol-b || fail "vol-b differs from the served tree"
+                jq -e '.ok == true and .partial == false and (.lastSuccess >= .started)' state/status.json >/dev/null || { cat state/status.json >&2; fail "status.json is not a clean success"; }
+                [ "$(cat state/kept/vol-a)" = 2 ] || fail "kept/vol-a is not the exact file count"
+                [ "$(cat state/kept/vol-b)" = 1 ] || fail "kept/vol-b is not the exact file count"
+                for m in corbet_s3_pull_transferred_bytes_total corbet_s3_pull_listing_bytes_estimate_total corbet_s3_bucket_bytes; do
+                  grep -q "$m" textfile/nixbackup-s3-pull.prom || { cat textfile/*.prom >&2; fail "the .prom file lacks $m"; }
+                done
+                start=$(jq -r .started state/status.json)
+                ./proof.sh "$start" || { cat state/status.json >&2; fail "the arrival proof refused a clean run"; }
+                echo "ok   - clean sync of two volumes: files, status, kept counts, meter, arrival proof"
+
+                # 2. a partial run (one volume only) never advances lastSuccess
+                before=$(jq -r .lastSuccess state/status.json)
+                sleep 1
+                STORAGE_BACKUP_ONLY=vol-a run_job || { cat job.log >&2; fail "the partial run failed"; }
+                jq -e '.ok == false and .partial == true' state/status.json >/dev/null || { cat state/status.json >&2; fail "the partial run is not partial-false-ok"; }
+                [ "$(jq -r .lastSuccess state/status.json)" = "$before" ] || fail "a partial run advanced lastSuccess"
+                echo "ok   - partial run: only vol-a, partial true, lastSuccess kept"
+
+                # 3. a missing leaf dataset for one volume fails closed, the other still syncs
+                grep -v "vol-b" datasets-all.txt > datasets.txt
+                rm state/status.json
+                echo 1111111111 > state/status.json.seed
+                jq -n '{ok:false,lastSuccess:1111111111}' > state/status.json
+                STORAGE_BACKUP_ONLY= run_job && fail "a run with a missing leaf dataset succeeded"
+                jq -e '.ok == false and (.buckets["store/bucket/vol-b"].error | test("dataset .* missing"))' state/status.json >/dev/null || { cat state/status.json >&2; fail "the missing-dataset failure is not recorded"; }
+                [ "$(jq -r .lastSuccess state/status.json)" = 1111111111 ] || fail "a failed run advanced lastSuccess"
+                diff -r plain/vol-a mnt/bucket/vol-a || fail "vol-a did not sync while vol-b's dataset was missing"
+                echo "ok   - missing leaf dataset: run fails, error recorded, other volume synced, lastSuccess kept"
+                cp datasets-all.txt datasets.txt
+
+                # 4. empty credentials: exit 1 and an ok:false status
+                : > cred/access-key-id
+                run_job && fail "the run succeeded with empty credentials"
+                jq -e '.ok == false' state/status.json >/dev/null || { cat state/status.json >&2; fail "empty credentials did not write an ok:false status"; }
+                echo "ok   - empty credentials: exit 1, ok:false status"
+
+                kill $serve_pid 2>/dev/null || true
                 echo ok > $out
               '';
         }

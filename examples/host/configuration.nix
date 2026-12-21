@@ -6,10 +6,17 @@
 # placeholders. It exists so the modules can be type-checked and so the units
 # they generate can be asserted against — nothing here touches a real disk, and
 # no pool, host or endpoint from any real system appears.
-{ config, lib, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 let
   # the per-app backups of ../app-backups.nix (lib.appBackups): this placeholder host plays both the receiver and a sender
   appBackups = import ../../lib/app-backups.nix { inherit lib; } (import ../app-backups.nix);
+  # a stand-in cbkp for the s3Pull registration below (the real binary comes from the caller's package)
+  fakeCbkp = pkgs.writeShellScriptBin "cbkp" "exit 0";
 in
 {
   # Enforce the receive-destination invariants. See studies/phantom-write-footgun.md
@@ -175,11 +182,19 @@ in
     loginTemplate = "@ACCOUNT@%@MASTER@"; # the master user logs in on behalf of each account
     masterUserFile = "/run/secrets/mail-export-master-user";
     passwordFile = "/run/secrets/mail-export-password";
-    imap.excludeMailboxes = [ "Shared Folders" "Shared Folders/*" ]; # every folder once, under its owner
+    imap.excludeMailboxes = [
+      "Shared Folders"
+      "Shared Folders/*"
+    ]; # every folder once, under its owner
     accounts = {
       alice = { };
-      team = { dav = false; };
-      bob = { mail = false; directory = "robert"; }; # calendars and contacts only, in its own folder name
+      team = {
+        dav = false;
+      };
+      bob = {
+        mail = false;
+        directory = "robert";
+      }; # calendars and contacts only, in its own folder name
     };
   };
 
@@ -213,8 +228,14 @@ in
       resources = appBackups.host.streams;
       prefixes = appBackups.host.streamPrefixes;
       senders = {
-        node-a = { address = "192.0.2.21"; key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleExampleEx"; };
-        node-b = { address = "192.0.2.22"; key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleExampleEx"; };
+        node-a = {
+          address = "192.0.2.21";
+          key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleExampleEx";
+        };
+        node-b = {
+          address = "192.0.2.22";
+          key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleExampleExampleExampleExampleExampleEx";
+        };
       };
     };
     verifyItems = appBackups.verifyItems;
@@ -223,7 +244,10 @@ in
   # A sender of the streams case: the zvol of notes-db, frozen for its snapshot, sent to the receiver above.
   nixbackup.zvolPush = {
     enable = true;
-    streams.notes-db = { dataset = "example-hot/drbd/notes-db"; mountpoint = "/srv/notes-db"; };
+    streams.notes-db = {
+      dataset = "example-hot/drbd/notes-db";
+      mountpoint = "/srv/notes-db";
+    };
     hostAlias = "receiver-streams";
     hostName = "192.0.2.10";
     user = "zvol-stream";
@@ -238,10 +262,21 @@ in
 
   # A readable copy of an rclone-crypt bucket: decrypted into a dataset, only ever adding or updating, verified, watched.
   users.groups.media = { };
-  users.users.media-copy = { isSystemUser = true; group = "media"; };
+  users.users.media-copy = {
+    isSystemUser = true;
+    group = "media";
+  };
   nixbackup.rcloneCopy.jobs.media = {
-    remote = { provider = "Other"; endpoint = "https://s3.example.org"; region = "example-1"; bucket = "media"; };
-    crypt = { filenameEncryption = "standard"; directoryNameEncryption = true; };
+    remote = {
+      provider = "Other";
+      endpoint = "https://s3.example.org";
+      region = "example-1";
+      bucket = "media";
+    };
+    crypt = {
+      filenameEncryption = "standard";
+      directoryNameEncryption = true;
+    };
     credentials = {
       accessKeyIdFile = "/run/secrets/media-copy/access-key-id";
       secretAccessKeyFile = "/run/secrets/media-copy/secret-access-key";
@@ -252,5 +287,28 @@ in
     user = "media-copy";
     group = "media";
     schedule = "01:00";
+  };
+
+  # A nightly S3 prefix sync into ZFS datasets, proven on arrival: placeholder values only.
+  nixbackup.s3Pull = {
+    enable = true;
+    cbkpPackage = fakeCbkp;
+    datasetRoot = "example-cold/backups/s3/store";
+    sources = {
+      vol-a = "bucket/vol-a";
+    };
+    remote = {
+      name = "store";
+      endpoint = "https://s3.example.org";
+      region = "example-1";
+    };
+    credentials = {
+      accessKeyIdFile = "/run/secrets/s3-pull/access-key-id";
+      secretAccessKeyFile = "/run/secrets/s3-pull/secret-access-key";
+    };
+    meter = {
+      enable = true;
+      sourceLabel = "store";
+    };
   };
 }
