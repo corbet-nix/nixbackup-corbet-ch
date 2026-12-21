@@ -91,6 +91,11 @@
         # fail-closed ZFS parent layout convergence, arrival proof registration (cbkp
         # pull-proof), and optional Prometheus textfile metering (cbkp pull-stats).
         s3Pull = ./modules/s3-pull.nix;
+
+        # nixbackup.offsiteBackup: the last-resort off-site backup -- one sealed set per run to
+        # PostgreSQL (cbkp offsite push), a monthly check, its arrival proof (cbkp offsite prove),
+        # and the optional spool receive door (cbkp offsite receive).
+        offsiteBackup = ./modules/offsite-backup.nix;
       };
 
       # One more module, system-manager only (see its own header for why no
@@ -930,6 +935,7 @@
                 nixbackup-destinations = "re-asserts receive-destination properties";
                 nixbackup-monitor = "the monitor itself (reads the stamps)";
                 nixbackup-s3-pull-layout = "converges the parent ZFS datasets of s3Pull (no data moves)";
+                nixbackup-offsite-backup-check = "monthly check of the offsiteBackup store; its stamp is its verdict (no data moves)";
                 nixbackup-snapper-backup-reapply = "re-applies snapper's configuration";
                 nixbackup-local-snapshots = "snapshots in place on the source; the copy is btrbkPull's job";
               };
@@ -2598,6 +2604,303 @@
                   [ -x "$resolved" ] || fail "/bin/$b does not resolve inside the image to an executable file"
                 done
                 echo "ok   - appBackupImage (stub cbkp): manifest, User 65534:65534, PATH=/bin, /tmp 1777, and executable /bin/cbkp, /bin/rsync, /bin/ssh"
+                echo ok > $out
+              '';
+
+          # offsiteBackup, by BEHAVIOUR: the ITEMS JSON round-trips, upload=false drops the
+          # credential and PGHOST, event-started and timer-started pushes differ as declared,
+          # the spool door exists only when asked, and the rendered receiver script runs
+          # against a stub cbkp. Malformed configurations are refused at eval time.
+          offsite-backup-behaviour =
+            let
+              stubCbkp = pkgs.writeShellScriptBin "cbkp" ''
+                case "''${1:-} ''${2:-}" in
+                  "offsite push") echo "stub push" ;;
+                  "offsite check") echo "stub check" ;;
+                  "offsite prove") echo "stub prove $3" ;;
+                  "offsite receive")
+                    [ "''${SPOOL_DIR:-}" = "/var/lib/offsite-spool-test" ] || { echo "SPOOL_DIR=$SPOOL_DIR" >&2; exit 1; }
+                    [ "''${MAX_BYTES:-}" = "1048576" ] || { echo "MAX_BYTES=$MAX_BYTES" >&2; exit 1; }
+                    [ "''${KEEP:-}" = "5" ] || { echo "KEEP=$KEEP" >&2; exit 1; }
+                    cat >/dev/null
+                    echo received
+                    ;;
+                  *) echo "stub cbkp: unexpected $*" >&2; exit 1 ;;
+                esac
+              '';
+              recipient0 = "age1" + "qqqqqqqqqqqqqq" + "qqqqqqqqqqqqqq" + "qqqqqqqqqqqqqq" + "qqqqqqqqqqqqqqqq";
+              validItems = [
+                {
+                  name = "recovery-guide";
+                  kind = "text";
+                  path = "/etc/recovery-guide.txt";
+                  min = 512;
+                  max = 67108864;
+                }
+                {
+                  name = "host-keys";
+                  kind = "file";
+                  paths = [ "/etc/ssh/example-host_ed25519_key" ];
+                  min = 256;
+                  max = 65536;
+                }
+                {
+                  name = "disk-headers";
+                  kind = "luks";
+                  published = [ "/var/lib/luks/example-disk.header" ];
+                  min = 65536;
+                  max = 67108864;
+                }
+                {
+                  name = "master-identity";
+                  kind = "raw";
+                  path = "/etc/secrets/example-identity.age";
+                  stanza = "scrypt";
+                  min = 256;
+                  max = 65536;
+                }
+                {
+                  name = "peer-copy";
+                  kind = "spool";
+                  dir = "/var/lib/offsite-spool-test";
+                  maxAgeDays = 14;
+                  min = 16384;
+                  max = 67108864;
+                }
+              ];
+              validConfig = extra: {
+                nixbackup.offsiteBackup = {
+                  enable = true;
+                  cbkpPackage = stubCbkp;
+                  recipient = recipient0;
+                  items = validItems;
+                  pg = {
+                    host = "db.example.org";
+                    passFile = "/run/secrets/offsite-backup-pgpass";
+                  };
+                  push = {
+                    afterUnits = [ "example-snapshot.service" ];
+                  };
+                  proof.boundByUnit = "example-snapshot.service";
+                }
+                // extra;
+              };
+              mk =
+                extra:
+                lib.nixosSystem {
+                  inherit system;
+                  modules = [
+                    self.nixosModules.offsiteBackup
+                    bareStubs
+                    (validConfig extra)
+                  ];
+                };
+              h = mk { };
+              hNoUpload = mk {
+                upload = false;
+                check.enable = false;
+              };
+              hTimer = mk {
+                push.afterUnits = [ ];
+                push.schedule = "*-*-* 04:30:00";
+              };
+              hSpool = mk {
+                spool = {
+                  enable = true;
+                  directory = "/var/lib/offsite-spool-test";
+                  from = [ "192.0.2.10" ];
+                  maxBytes = 1048576;
+                  keep = 5;
+                  authorizedKeys = [
+                    {
+                      key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAEXAMPLEKEY spool@example.org";
+                    }
+                  ];
+                };
+              };
+              renderedItems = h.config.nixbackup.offsiteBackup.items;
+              wantItems = map (i: builtins.removeAttrs i [ ]) validItems;
+              pushSvc = h.config.systemd.services.nixbackup-offsite-backup;
+              pushEnv = pushSvc.environment;
+              noUploadEnv = hNoUpload.config.systemd.services.nixbackup-offsite-backup.environment;
+              itemsFile = pushEnv.ITEMS;
+              itemsJsonText = builtins.readFile itemsFile;
+              spoolKeyLine = lib.head hSpool.config.users.users.offsite-spool.openssh.authorizedKeys.keys;
+              receiveScript = lib.elemAt (lib.splitString "\"" spoolKeyLine) 3;
+            in
+            assert lib.assertMsg (builtins.fromJSON itemsJsonText == wantItems)
+              "offsiteBackup: the ITEMS JSON must round-trip the declared items (names/kinds/min/max/optional fields, no extra keys)";
+            assert lib.assertMsg (
+              pushEnv ? UPLOAD
+              && pushEnv.UPLOAD == "1"
+              && pushSvc.serviceConfig.LoadCredential == [ "pgpass:/run/secrets/offsite-backup-pgpass" ]
+              && pushEnv ? PGHOST
+              && pushEnv.PGHOST == "db.example.org"
+            ) "offsiteBackup: upload=true must set UPLOAD=1, the pgpass credential and PGHOST";
+            assert lib.assertMsg (
+              noUploadEnv ? UPLOAD
+              && noUploadEnv.UPLOAD == "0"
+              && !(noUploadEnv ? PGHOST)
+              && hNoUpload.config.systemd.services.nixbackup-offsite-backup.serviceConfig.LoadCredential == [ ]
+            ) "offsiteBackup: upload=false must set UPLOAD=0 with no PGHOST and no pgpass credential";
+            assert lib.assertMsg (
+              !(h.config.systemd.timers ? nixbackup-offsite-backup)
+              && (h.config.nixbackup.backups ? "offsite-backup")
+              && h.config.nixbackup.backups."offsite-backup".boundBy == "example-snapshot.service"
+            ) "offsiteBackup: event-started push has no timer and names boundBy";
+            assert lib.assertMsg (
+              (hTimer.config.systemd.timers ? nixbackup-offsite-backup)
+              && hTimer.config.systemd.timers.nixbackup-offsite-backup.timerConfig.OnCalendar == "*-*-* 04:30:00"
+              && hTimer.config.nixbackup.backups."offsite-backup".boundBy == null
+            ) "offsiteBackup: timer-started push has the declared timer and no boundBy";
+            assert lib.assertMsg (
+              (hSpool.config.users.users ? offsite-spool)
+              && lib.hasPrefix "restrict,from=\"192.0.2.10\",command=\"" spoolKeyLine
+              && (lib.elem "d /var/lib/offsite-spool-test 0750 offsite-spool offsite-spool -" (
+                lib.splitString "\n" (builtins.concatStringsSep "\n" hSpool.config.systemd.tmpfiles.rules)
+              ))
+            ) "offsiteBackup: spool door keys, forced command and tmpfiles must be rendered";
+            assert lib.assertMsg (
+              !(h.config.users.users ? offsite-spool)
+            ) "offsiteBackup: spool.enable=false must create no spool user";
+            assert lib.assertMsg (buildFailsWith self.nixosModules.offsiteBackup {
+              nixbackup.offsiteBackup = {
+                enable = true;
+                cbkpPackage = null;
+                inherit recipient0;
+                items = validItems;
+                pg = {
+                  host = "db.example.org";
+                  passFile = "/run/secrets/offsite-backup-pgpass";
+                };
+                push.schedule = "*-*-* 04:30:00";
+              };
+            }) "offsiteBackup: cbkpPackage = null must be refused";
+            assert lib.assertMsg (buildFailsWith self.nixosModules.offsiteBackup {
+              nixbackup.offsiteBackup = {
+                enable = true;
+                cbkpPackage = stubCbkp;
+                inherit recipient0;
+                items = [ ];
+                pg = {
+                  host = "db.example.org";
+                  passFile = "/run/secrets/offsite-backup-pgpass";
+                };
+                push.schedule = "*-*-* 04:30:00";
+              };
+            }) "offsiteBackup: empty items must be refused";
+            assert lib.assertMsg (buildFailsWith self.nixosModules.offsiteBackup {
+              nixbackup.offsiteBackup = {
+                enable = true;
+                cbkpPackage = stubCbkp;
+                inherit recipient0;
+                items = validItems ++ [ (lib.head validItems) ];
+                pg = {
+                  host = "db.example.org";
+                  passFile = "/run/secrets/offsite-backup-pgpass";
+                };
+                push.schedule = "*-*-* 04:30:00";
+              };
+            }) "offsiteBackup: duplicate item names must be refused";
+            assert lib.assertMsg (buildFailsWith self.nixosModules.offsiteBackup {
+              nixbackup.offsiteBackup = {
+                enable = true;
+                cbkpPackage = stubCbkp;
+                inherit recipient0;
+                items = [
+                  {
+                    name = "bad-item";
+                    kind = "file";
+                    path = "/etc/example-unseal-key";
+                    min = 256;
+                    max = 65536;
+                  }
+                ];
+                pg = {
+                  host = "db.example.org";
+                  passFile = "/run/secrets/offsite-backup-pgpass";
+                };
+                push.schedule = "*-*-* 04:30:00";
+              };
+            }) "offsiteBackup: an item naming unseal material must be refused";
+            assert lib.assertMsg (buildFailsWith self.nixosModules.offsiteBackup {
+              nixbackup.offsiteBackup = {
+                enable = true;
+                cbkpPackage = stubCbkp;
+                inherit recipient0;
+                items = validItems;
+                pg = {
+                  host = "db.example.org";
+                  passFile = "/run/secrets/offsite-backup-pgpass";
+                };
+                spool = {
+                  enable = true;
+                  directory = "/var/lib/offsite-spool-test";
+                  from = [ ];
+                  authorizedKeys = [
+                    {
+                      key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAEXAMPLEKEY spool@example.org";
+                    }
+                  ];
+                };
+                push.schedule = "*-*-* 04:30:00";
+              };
+            }) "offsiteBackup: spool.enable with empty from must be refused";
+            assert lib.assertMsg (buildFailsWith self.nixosModules.offsiteBackup {
+              nixbackup.offsiteBackup = {
+                enable = true;
+                cbkpPackage = stubCbkp;
+                inherit recipient0;
+                items = validItems;
+                pg = {
+                  host = "db.example.org";
+                  passFile = "/run/secrets/offsite-backup-pgpass";
+                };
+                push = {
+                  afterUnits = [ "example-snapshot.service" ];
+                  schedule = "*-*-* 04:30:00";
+                };
+              };
+            }) "offsiteBackup: both afterUnits and schedule must be refused";
+            assert lib.assertMsg (buildFailsWith self.nixosModules.offsiteBackup {
+              nixbackup.offsiteBackup = {
+                enable = true;
+                cbkpPackage = stubCbkp;
+                inherit recipient0;
+                items = validItems;
+                pg = {
+                  host = "db.example.org";
+                  passFile = "/run/secrets/offsite-backup-pgpass";
+                };
+              };
+            }) "offsiteBackup: neither afterUnits nor schedule must be refused";
+            assert lib.assertMsg (buildFailsWith self.nixosModules.offsiteBackup {
+              nixbackup.offsiteBackup = {
+                enable = true;
+                cbkpPackage = stubCbkp;
+                recipient = "";
+                items = validItems;
+                pg = {
+                  host = "db.example.org";
+                  passFile = "/run/secrets/offsite-backup-pgpass";
+                };
+                push.schedule = "*-*-* 04:30:00";
+              };
+            }) "offsiteBackup: an empty recipient must be refused";
+            pkgs.runCommand "nixbackup-check-offsite-backup-behaviour"
+              {
+                nativeBuildInputs = [
+                  pkgs.coreutils
+                  pkgs.jq
+                ];
+                inherit receiveScript;
+                inherit itemsFile;
+              }
+              ''
+                fail() { echo "FAIL - $*" >&2; exit 1; }
+                jq -e '. == [ {name:"recovery-guide",kind:"text",path:"/etc/recovery-guide.txt",min:512,max:67108864}, {name:"host-keys",kind:"file",paths:["/etc/ssh/example-host_ed25519_key"],min:256,max:65536}, {name:"disk-headers",kind:"luks",published:["/var/lib/luks/example-disk.header"],min:65536,max:67108864}, {name:"master-identity",kind:"raw",path:"/etc/secrets/example-identity.age",stanza:"scrypt",min:256,max:65536}, {name:"peer-copy",kind:"spool",dir:"/var/lib/offsite-spool-test",maxAgeDays:14,min:16384,max:67108864} ]' "$itemsFile" >/dev/null || fail "the rendered ITEMS JSON does not equal the declared items"
+                printf 'ciphertext' | "$receiveScript" | grep -qx received || fail "the rendered receiver script did not run cbkp offsite receive with SPOOL_DIR/MAX_BYTES/KEEP"
+                echo "ok   - offsiteBackup: ITEMS JSON round-trips, receiver script runs the stub cbkp"
                 echo ok > $out
               '';
         }

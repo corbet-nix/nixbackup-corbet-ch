@@ -18,7 +18,7 @@ takes this one as an input; its only flake input is `nixpkgs`. See
 
 | output | contents |
 |---|---|
-| `nixosModules` | `destinations`, `autobootstrap`, `monitor`, `btrbkPush`, `localSnapshots`, `btrbkPull`, `filesPull`, `rcloneCopy`, `appReceiver`, `zvolPush`, `mailExport`, `s3Pull`, `backups` |
+| `nixosModules` | `destinations`, `autobootstrap`, `monitor`, `btrbkPush`, `localSnapshots`, `btrbkPull`, `filesPull`, `rcloneCopy`, `appReceiver`, `zvolPush`, `mailExport`, `s3Pull`, `offsiteBackup`, `backups` |
 | `systemManagerModules` | `snapperBackup` (system-manager only; no `nixosModules` export) |
 | `lib` | `tree`, `appBackups`, `appBackupImage`, `appBackupCoverage` |
 | `checks` | the checks listed under [Checks and tests](#checks-and-tests), for `x86_64-linux` and `aarch64-linux` |
@@ -347,6 +347,68 @@ and never advances `lastSuccess`.
 | `nixbackup.s3Pull.meter.fileName` | string | `"${config.nixbackup.s3Pull.unitName}.prom"` | Filename inside `textfileDir` (no `/` or `..`). |
 | `nixbackup.s3Pull.layout.enable` | bool | `true` | Converge `<datasetRoot>` and bucket parents only; never create leaf datasets. |
 | `nixbackup.s3Pull.layout.readmeText` | null or string | `null` | Optional README written to `<mountRoot>/README.md` by the layout unit. |
+
+### `nixbackup.offsiteBackup` — `modules/offsite-backup.nix`
+
+The last-resort off-site backup: one sealed set per run to PostgreSQL (`cbkp offsite push`), a
+monthly check of the store (`cbkp offsite check`), its arrival proof (`cbkp offsite prove`,
+registered in `nixbackup.backups`), and the optional spool receive door (`cbkp offsite receive`
+behind a restricted forced SSH command). The module is parameterized with zero private values:
+the caller supplies the item list, the single age recipient, the PostgreSQL host, the
+budget/retention numbers, the spool directory and the spool door credentials. The `cbkp` package
+is caller-supplied; the password file is loaded as the systemd credential `pgpass` and producing
+the plain file stays the caller's job (no unseal unit is created here).
+
+| option | type | default | purpose |
+|---|---|---|---|
+| `nixbackup.offsiteBackup.enable` | bool | `false` | Enable the push unit, the monthly check, the arrival proof and (when asked) the spool door. |
+| `nixbackup.offsiteBackup.cbkpPackage` | null or package | `null` | Package providing `bin/cbkp` (`offsite push\|check\|prove\|receive`); required when enabled. |
+| `nixbackup.offsiteBackup.upload` | bool | `true` | Upload the sealed set (`UPLOAD=1`); false is a dry run (`UPLOAD=0`, no `pgpass`, no `PGHOST`). |
+| `nixbackup.offsiteBackup.recipient` | string | required | The single age X25519 recipient (`age1` plus 58 bech32 characters). |
+| `nixbackup.offsiteBackup.items` | list of item submodule | `[ ]` | Items of one sealed set, rendered to the `ITEMS` JSON file; non-empty, unique `[a-z0-9-]+` names, `min < max`, no `unseal` in any path field. |
+| `nixbackup.offsiteBackup.budgetBytes` | positive int | `268435456` | `BUDGET=` — ciphertext budget of the whole store. |
+| `nixbackup.offsiteBackup.keep.daily` | positive int | `7` | `KEEP_DAILY=`. |
+| `nixbackup.offsiteBackup.keep.weekly` | positive int | `4` | `KEEP_WEEKLY=`. |
+| `nixbackup.offsiteBackup.keep.monthly` | positive int | `6` | `KEEP_MONTHLY=`. |
+| `nixbackup.offsiteBackup.spool.enable` | bool | `false` | Create the spool user and its restricted forced-command receive door. |
+| `nixbackup.offsiteBackup.spool.directory` | string | `""` | `SPOOL_DIR=`; required when `spool.enable`. |
+| `nixbackup.offsiteBackup.spool.user` | string | `"offsite-spool"` | System user owning the spool door. |
+| `nixbackup.offsiteBackup.spool.group` | string | `config.nixbackup.offsiteBackup.spool.user` | Group owning the spool door. |
+| `nixbackup.offsiteBackup.spool.home` | null or string | `null` | Spool user home; null derives the parent of `spool.directory`. |
+| `nixbackup.offsiteBackup.spool.authorizedKeys` | list of `{ key; from; }` | `[ ]` | Door keys, rendered as `restrict,from="...",command="..." <key>`; at least one when `spool.enable`. |
+| `nixbackup.offsiteBackup.spool.from` | list of string | `[ ]` | Shared `from=` patterns; non-empty when `spool.enable`. |
+| `nixbackup.offsiteBackup.spool.maxBytes` | positive int | `67108864` | `MAX_BYTES=` for `receive`. |
+| `nixbackup.offsiteBackup.spool.keep` | unsigned int | `3` | `KEEP=` for `receive`. |
+| `nixbackup.offsiteBackup.stateDirectory` | string | `"offsite-backup"` | `STATE_DIR=` below `/var/lib` (mode 0700). |
+| `nixbackup.offsiteBackup.checkStateDirectory` | string | `"offsite-backup-check"` | `StateDirectory=` of the monthly check. |
+| `nixbackup.offsiteBackup.pg.host` | string | `""` | `PGHOST=`; required when `upload`. |
+| `nixbackup.offsiteBackup.pg.passFile` | string | `""` | One-line password file, loaded as credential `pgpass`; required when `upload`. |
+| `nixbackup.offsiteBackup.push.unitName` | string | `"nixbackup-offsite-backup"` | The push service (and its timer, when scheduled). |
+| `nixbackup.offsiteBackup.push.afterUnits` | list of string | `[ ]` | Event start: units the push is after/wants; no timer of its own. |
+| `nixbackup.offsiteBackup.push.schedule` | null or string | `null` | `OnCalendar=` of the push timer; exactly one of `afterUnits`/`schedule`. |
+| `nixbackup.offsiteBackup.push.runMinutes` | positive int | `360` | Assumed run time for the arrival proof's limit until measured. |
+| `nixbackup.offsiteBackup.check.enable` | bool | `true` | The monthly check unit; only when `upload`. |
+| `nixbackup.offsiteBackup.check.unitName` | string | `"nixbackup-offsite-backup-check"` | The check service and timer. |
+| `nixbackup.offsiteBackup.check.schedule` | string | `"*-*-01 07:00:00"` | `OnCalendar=` of the check timer. |
+| `nixbackup.offsiteBackup.check.maxAgeDays` | positive int | `35` | `MAX_AGE_DAYS=`; must exceed 2. |
+| `nixbackup.offsiteBackup.proof.enable` | bool | `true` | Register `nixbackup.backups."offsite-backup"` with the `cbkp offsite prove` proof. |
+| `nixbackup.offsiteBackup.proof.boundByUnit` | string | `""` | Event unit bounding an event-started push; required when `proof.enable` and `push.schedule` is null. |
+
+Each `nixbackup.offsiteBackup.items.<n>`:
+
+| option | type | default | purpose |
+|---|---|---|---|
+| `...name` | string | required | `[a-z0-9-]+`, unique. |
+| `...kind` | enum | required | `text\|dir\|file\|luks\|raw\|spool`. |
+| `...min` | unsigned int | required | Minimum ciphertext size. |
+| `...max` | positive int | required | Maximum ciphertext size; must exceed `min`. |
+| `...path` | null or string | `null` | Single source file. |
+| `...dir` | null or string | `null` | Source directory. |
+| `...glob` | null or string | `null` | File glob below `dir`. |
+| `...paths` | list of string | `[ ]` | Source files. |
+| `...published` | list of string | `[ ]` | Published header paths. |
+| `...stanza` | string | `"X25519"` | age stanza (for example `scrypt` for an item stored as it is). |
+| `...maxAgeDays` | null or unsigned int | `null` | Maximum age of the newest source copy. |
 
 ### `nixbackup.appReceiver` — `modules/app-receiver.nix`
 
@@ -709,6 +771,7 @@ modules and execute it against mocks. The complete set:
 | `mail-export-first-run` | The job script's generated `mbsyncrc` (with the example's `imap.pipelineDepth`) passes the real isync parser, and its vdirsyncer discover step, fed an answer for the create prompt, creates the local collection and syncs an event from a stand-in server directory. |
 | `mail-export-deletions` | Runs the job script's `mbsyncrc` through the real isync against a Maildir that plays the server: with `mirrorDeletions` an expunged message and a removed folder disappear, a message only flagged as deleted stays with its flag; by default everything stays. |
 | `s3-pull-behaviour` | Executes the rendered `s3Pull` sync script against a real loopback `rclone serve s3` and a mock `zfs`, with a stub `cbkp` (`pull-stats`/`pull-proof`): a clean two-volume sync writes `status.json`, exact `kept/<volume>` counts, the `.prom` meter file, and passes the rendered arrival proof; a partial run (`STORAGE_BACKUP_ONLY`) and a missing leaf dataset fail closed without advancing `lastSuccess`; empty credentials exit 1 with an `ok:false` status; the layout/`ExecCondition` and sync-unit invariants hold, and the fail-closed option assertions (no `cbkpPackage`, empty `sources`, credential exclusivity, `..` in a source, leading `/` in `datasetRoot`) refuse evaluation. |
+| `offsite-backup-behaviour` | Evaluates minimal `offsiteBackup` configurations with a stub `cbkp` (push-only, push plus spool, event-started versus timer-started) and runs the rendered receiver script against the stub: the `ITEMS` JSON round-trips the declared items with no extra keys; `upload = false` sets `UPLOAD=0` with no `pgpass` credential and no `PGHOST`; event-started pushes have no timer and name `boundBy`, timer-started pushes carry the declared `OnCalendar` and no `boundBy`; the spool door (user, `restrict,from="..."` key with the receive script, tmpfiles) exists only with `spool.enable`; and the fail-closed assertions (no `cbkpPackage`, empty/duplicate items, an item naming `unseal`, spool without `from`, both/neither push triggers, empty recipient) refuse evaluation. |
 
 The checks inspect or execute generated units; they do not create a ZFS pool, a
 BTRFS filesystem, or a container, and do not receive a real stream. The only
