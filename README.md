@@ -18,8 +18,8 @@ takes this one as an input; its only flake input is `nixpkgs`. See
 
 | output | contents |
 |---|---|
-| `nixosModules` | `destinations`, `autobootstrap`, `monitor`, `btrbkPush`, `localSnapshots`, `btrbkPull`, `filesPull`, `rcloneCopy`, `appReceiver`, `zvolPush`, `mailExport`, `s3Pull`, `offsiteBackup`, `backups` |
-| `systemManagerModules` | `snapperBackup` (system-manager only; no `nixosModules` export) |
+| `nixosModules` | `destinations`, `autobootstrap`, `monitor`, `btrbkPush`, `localSnapshots`, `btrbkPull`, `filesPull`, `rcloneCopy`, `appReceiver`, `zvolPush`, `mailExport`, `s3Pull`, `offsiteBackup`, `offsiteLuks`, `backups` |
+| `systemManagerModules` | `snapperBackup` (system-manager only; no `nixosModules` export), `offsiteLuks` (also a `nixosModules` export) |
 | `lib` | `tree`, `appBackups`, `appBackupImage`, `appBackupCoverage` |
 | `checks` | the checks listed under [Checks and tests](#checks-and-tests), for `x86_64-linux` and `aarch64-linux` |
 | `formatter` | `nixfmt-rfc-style` for each supported system |
@@ -410,6 +410,40 @@ Each `nixbackup.offsiteBackup.items.<n>`:
 | `...stanza` | string | `"X25519"` | age stanza (for example `scrypt` for an item stored as it is). |
 | `...maxAgeDays` | null or unsigned int | `null` | Maximum age of the newest source copy. |
 
+### `nixbackup.offsiteLuks` — `modules/offsite-luks.nix`
+
+Exported as both `nixosModules.offsiteLuks` and `systemManagerModules.offsiteLuks`. The
+laptop half of the off-site spool push: seal this machine's LUKS headers on the machine
+(`cbkp offsite seal`, in the unit's tmpfs runtime directory) and push the ciphertext over
+SSH into the spool receive door of `nixbackup.offsiteBackup` above (slice 01, the server
+half). Only ciphertext leaves the machine. Away from every spool address the unit logs one
+line and exits 0 (the next run retries); a spool refusal fails the unit. Freshness is
+judged server-side by `offsiteBackup`'s check/prove, so this module registers no arrival
+proof (system-manager hosts have no `nixbackup.backups`). It touches only
+`systemd.services`, `systemd.timers` and assertions, so it evaluates under both NixOS and
+system-manager.
+
+| option | type | default | purpose |
+|---|---|---|---|
+| `nixbackup.offsiteLuks.enable` | bool | `false` | Enable the daily seal-and-push unit. |
+| `nixbackup.offsiteLuks.cbkpPackage` | null or package | `null` | Package providing `bin/cbkp` (`offsite seal`); required when enabled. |
+| `nixbackup.offsiteLuks.recipient` | string | required | The single age X25519 recipient (`age1` plus 58 bech32 characters). |
+| `nixbackup.offsiteLuks.item.name` | string | `"luks-headers"` | `[a-z0-9-]+`; the one sealed item. |
+| `nixbackup.offsiteLuks.item.kind` | string | `"luks"` | `raw`/`spool` are refused (seal rejects stored-as-is items). |
+| `nixbackup.offsiteLuks.item.min` | unsigned int | `16384` | Minimum ciphertext size; must be below `max`. |
+| `nixbackup.offsiteLuks.item.max` | positive int | `67108864` | Maximum ciphertext size. |
+| `nixbackup.offsiteLuks.item.published` | list of string | `[ ]` | Published header paths. |
+| `nixbackup.offsiteLuks.spool.user` | string | `"offsite-spool"` | SSH user on the spool host. |
+| `nixbackup.offsiteLuks.spool.hosts` | list of string | required | Spool addresses tried in order; non-empty when enabled. |
+| `nixbackup.offsiteLuks.spool.port` | unsigned int | `22` | SSH port of the spool host. |
+| `nixbackup.offsiteLuks.spool.knownHostsFile` | string | required | known_hosts file pinning the spool host key(s); never learned. |
+| `nixbackup.offsiteLuks.spool.sshKeyFile` | null or string | `null` | Plain key path, loaded as the systemd credential `ssh-key`; exactly one key source required. |
+| `nixbackup.offsiteLuks.spool.prepareKeyScript` | null or string | `null` | Caller fragment writing `$RUNTIME_DIRECTORY/ssh-key` (0600) -- where unsealing lives; exactly one key source required. |
+| `nixbackup.offsiteLuks.stateDirectory` | string | `"offsite-luks"` | `STATE_DIR=` below `/var/lib` (mode 0700). |
+| `nixbackup.offsiteLuks.schedule` | string | `"daily"` | `OnCalendar=` of the timer. |
+| `nixbackup.offsiteLuks.randomizedDelaySec` | string | `"1h"` | `RandomizedDelaySec=` of the timer. |
+| `nixbackup.offsiteLuks.connectTimeoutSeconds` | positive int | `10` | SSH `ConnectTimeout=` per address. |
+
 ### `nixbackup.appReceiver` — `modules/app-receiver.nix`
 
 The receiver side of `lib.appBackups`: datasets for bucket and file copies,
@@ -772,6 +806,7 @@ modules and execute it against mocks. The complete set:
 | `mail-export-deletions` | Runs the job script's `mbsyncrc` through the real isync against a Maildir that plays the server: with `mirrorDeletions` an expunged message and a removed folder disappear, a message only flagged as deleted stays with its flag; by default everything stays. |
 | `s3-pull-behaviour` | Executes the rendered `s3Pull` sync script against a real loopback `rclone serve s3` and a mock `zfs`, with a stub `cbkp` (`pull-stats`/`pull-proof`): a clean two-volume sync writes `status.json`, exact `kept/<volume>` counts, the `.prom` meter file, and passes the rendered arrival proof; a partial run (`STORAGE_BACKUP_ONLY`) and a missing leaf dataset fail closed without advancing `lastSuccess`; empty credentials exit 1 with an `ok:false` status; the layout/`ExecCondition` and sync-unit invariants hold, and the fail-closed option assertions (no `cbkpPackage`, empty `sources`, credential exclusivity, `..` in a source, leading `/` in `datasetRoot`) refuse evaluation. |
 | `offsite-backup-behaviour` | Evaluates minimal `offsiteBackup` configurations with a stub `cbkp` (push-only, push plus spool, event-started versus timer-started) and runs the rendered receiver script against the stub: the `ITEMS` JSON round-trips the declared items with no extra keys; `upload = false` sets `UPLOAD=0` with no `pgpass` credential and no `PGHOST`; event-started pushes have no timer and name `boundBy`, timer-started pushes carry the declared `OnCalendar` and no `boundBy`; the spool door (user, `restrict,from="..."` key with the receive script, tmpfiles) exists only with `spool.enable`; and the fail-closed assertions (no `cbkpPackage`, empty/duplicate items, an item naming `unseal`, spool without `from`, both/neither push triggers, empty recipient) refuse evaluation. |
+| `offsite-luks-behaviour` | Evaluates `offsiteLuks` under NixOS and under a bare system-manager-style composition (systemd units only): the service carries `UMask` 0077, the state/runtime directories, the `ssh-key` credential and the declared timer; the rendered script seals via a stub `cbkp` and pushes via a stub `ssh` in the three exit-code cases (first address 255, second answers → success; all 255 → away exit 0; refusal 1 → exit 1), with the spool host key pinned. The fail-closed assertions (no `cbkpPackage`, both/neither key sources, empty `spool.hosts`, `kind = "raw"`) refuse evaluation. |
 
 The checks inspect or execute generated units; they do not create a ZFS pool, a
 BTRFS filesystem, or a container, and do not receive a real stream. The only

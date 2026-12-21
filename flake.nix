@@ -96,6 +96,12 @@
         # PostgreSQL (cbkp offsite push), a monthly check, its arrival proof (cbkp offsite prove),
         # and the optional spool receive door (cbkp offsite receive).
         offsiteBackup = ./modules/offsite-backup.nix;
+
+        # nixbackup.offsiteLuks: this machine's half of the spool push -- seal this
+        # machine's LUKS headers on the machine (cbkp offsite seal) and push the
+        # ciphertext over SSH into offsiteBackup's spool receive door. Dual-evaluable
+        # (systemd.units only), hence also a systemManagerModules export below.
+        offsiteLuks = ./modules/offsite-luks.nix;
       };
 
       # One more module, system-manager only (see its own header for why no
@@ -105,6 +111,12 @@
       # snapshot-replication tool is the `snapper` package's bundled `snbk`.
       systemManagerModules = {
         snapperBackup = ./modules/snapper-backup.nix;
+
+        # nixbackup.offsiteLuks: the laptop half of the off-site spool push
+        # (cbkp offsite seal + SSH into the spool door). Same module as the
+        # nixosModules export above: it touches only systemd.services,
+        # systemd.timers and assertions, so it evaluates on a non-NixOS host.
+        offsiteLuks = ./modules/offsite-luks.nix;
       };
 
       # lib.tree: the backup-tree rule (mechanism first, machine second, the source's own path below): `mirror` and `copy` derive a
@@ -2901,6 +2913,259 @@
                 jq -e '. == [ {name:"recovery-guide",kind:"text",path:"/etc/recovery-guide.txt",min:512,max:67108864}, {name:"host-keys",kind:"file",paths:["/etc/ssh/example-host_ed25519_key"],min:256,max:65536}, {name:"disk-headers",kind:"luks",published:["/var/lib/luks/example-disk.header"],min:65536,max:67108864}, {name:"master-identity",kind:"raw",path:"/etc/secrets/example-identity.age",stanza:"scrypt",min:256,max:65536}, {name:"peer-copy",kind:"spool",dir:"/var/lib/offsite-spool-test",maxAgeDays:14,min:16384,max:67108864} ]' "$itemsFile" >/dev/null || fail "the rendered ITEMS JSON does not equal the declared items"
                 printf 'ciphertext' | "$receiveScript" | grep -qx received || fail "the rendered receiver script did not run cbkp offsite receive with SPOOL_DIR/MAX_BYTES/KEEP"
                 echo "ok   - offsiteBackup: ITEMS JSON round-trips, receiver script runs the stub cbkp"
+                echo ok > $out
+              '';
+
+          # offsiteLuks, by BEHAVIOUR: the module evaluates under both NixOS and a bare
+          # system-manager-style composition (systemd.units + assertions only), the
+          # rendered unit pins UMask/state/runtime directories and the declared timer,
+          # and the rendered script runs against stub cbkp + stub ssh in the three
+          # cases of its exit-code contract (second address answers -> 0, every
+          # address 255 -> away exit 0, a refusal -> exit 1). Malformed configurations
+          # are refused at eval time.
+          offsite-luks-behaviour =
+            let
+              stubCbkp = pkgs.writeShellScriptBin "cbkp" ''
+                case "''${1:-} ''${2:-}" in
+                  "offsite seal")
+                    [ -n "''${RUNTIME_DIRECTORY:-}" ] || { echo "RUNTIME_DIRECTORY unset" >&2; exit 1; }
+                    mkdir -p "$RUNTIME_DIRECTORY/out"
+                    printf 'ciphertext' > "$RUNTIME_DIRECTORY/out/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.age"
+                    echo "$RUNTIME_DIRECTORY/out/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.age"
+                    ;;
+                  *) echo "stub cbkp: unexpected $*" >&2; exit 1 ;;
+                esac
+              '';
+              recipient0 = "age1" + "qqqqqqqqqqqqqq" + "qqqqqqqqqqqqqq" + "qqqqqqqqqqqqqq" + "qqqqqqqqqqqqqqqq";
+              validLuks = extra: {
+                nixbackup.offsiteLuks = {
+                  enable = true;
+                  cbkpPackage = stubCbkp;
+                  recipient = recipient0;
+                  spool = {
+                    hosts = [
+                      "192.0.2.10"
+                      "192.0.2.11"
+                    ];
+                    user = "offsite-spool";
+                    knownHostsFile = "/etc/ssh/known_hosts.example";
+                    sshKeyFile = "/etc/ssh/offsite-spool-key";
+                  };
+                }
+                // extra;
+              };
+              h = lib.nixosSystem {
+                inherit system;
+                modules = [
+                  self.nixosModules.offsiteLuks
+                  bareStubs
+                  (validLuks { })
+                ];
+              };
+              # Bare system-manager-style composition: only the option groups the
+              # module touches are declared, so any NixOS-only option it reaches
+              # for (tmpfiles, users, ...) fails this evaluation.
+              barePkgs = pkgs // {
+                writeText = name: _text: "/bare/${name}";
+                writeShellScript = name: _text: "/bare/${name}.sh";
+              };
+              bareSys = lib.evalModules {
+                modules = [
+                  {
+                    options.systemd.services = lib.mkOption {
+                      type = lib.types.attrsOf lib.types.attrs;
+                      default = { };
+                    };
+                    options.systemd.timers = lib.mkOption {
+                      type = lib.types.attrsOf lib.types.attrs;
+                      default = { };
+                    };
+                    options.assertions = lib.mkOption {
+                      type = lib.types.listOf lib.types.attrs;
+                      default = [ ];
+                    };
+                  }
+                  self.systemManagerModules.offsiteLuks
+                  (validLuks { })
+                ];
+                specialArgs = {
+                  pkgs = barePkgs;
+                };
+              };
+              svc = h.config.systemd.services.nixbackup-offsite-luks;
+              script = svc.serviceConfig.ExecStart;
+              bareSvc = bareSys.config.systemd.services.nixbackup-offsite-luks;
+              bareTimer = bareSys.config.systemd.timers.nixbackup-offsite-luks;
+              timer = h.config.systemd.timers.nixbackup-offsite-luks;
+              scriptText = builtins.readFile script;
+            in
+            assert lib.assertMsg
+              (
+                h.config.systemd.services ? nixbackup-offsite-luks
+                && h.config.systemd.timers ? nixbackup-offsite-luks
+                && timer.timerConfig.OnCalendar == "daily"
+                && timer.timerConfig.Persistent == true
+                && timer.timerConfig.RandomizedDelaySec == "1h"
+                && svc.serviceConfig.UMask == "0077"
+                && svc.serviceConfig.StateDirectory == [ "offsite-luks" ]
+                && svc.serviceConfig.StateDirectoryMode == "0700"
+                && svc.serviceConfig.RuntimeDirectory == "offsite-luks"
+                && svc.serviceConfig.RuntimeDirectoryMode == "0700"
+                && svc.serviceConfig.LoadCredential == [ "ssh-key:/etc/ssh/offsite-spool-key" ]
+                && svc.environment.ITEMS != ""
+                && svc.environment.RECIPIENT == recipient0
+                && svc.environment.STATE_DIR == "/var/lib/offsite-luks"
+              )
+              "offsiteLuks: the NixOS evaluation must render the service with UMask, state/runtime directories, the ssh-key credential and the declared timer";
+            assert lib.assertMsg
+              (
+                bareSvc.serviceConfig.UMask == "0077"
+                && bareTimer.timerConfig.OnCalendar == "daily"
+                && bareTimer.timerConfig.RandomizedDelaySec == "1h"
+              )
+              "offsiteLuks: the bare system-manager-style composition must evaluate the same unit and timer (systemd.units only, no NixOS-only options)";
+            assert lib.assertMsg
+              (
+                lib.hasInfix "offsite seal" scriptText
+                && lib.hasInfix "CREDENTIALS_DIRECTORY" scriptText
+                && lib.hasInfix "StrictHostKeyChecking=yes" scriptText
+                && lib.hasInfix "UserKnownHostsFile=" scriptText
+                && lib.hasInfix "BatchMode=yes" scriptText
+              )
+              "offsiteLuks: the rendered script must seal, take the key from the credential directory and pin the spool host key";
+            assert lib.assertMsg (buildFailsWith self.nixosModules.offsiteLuks {
+              nixbackup.offsiteLuks = {
+                enable = true;
+                cbkpPackage = null;
+                recipient = recipient0;
+                spool = {
+                  hosts = [ "192.0.2.10" ];
+                  knownHostsFile = "/etc/ssh/known_hosts.example";
+                  sshKeyFile = "/etc/ssh/offsite-spool-key";
+                };
+              };
+            }) "offsiteLuks: cbkpPackage = null must be refused";
+            assert lib.assertMsg (buildFailsWith self.nixosModules.offsiteLuks {
+              nixbackup.offsiteLuks = {
+                enable = true;
+                cbkpPackage = stubCbkp;
+                recipient = recipient0;
+                spool = {
+                  hosts = [ "192.0.2.10" ];
+                  knownHostsFile = "/etc/ssh/known_hosts.example";
+                  sshKeyFile = "/etc/ssh/offsite-spool-key";
+                  prepareKeyScript = "true";
+                };
+              };
+            }) "offsiteLuks: both key sources set must be refused";
+            assert lib.assertMsg (buildFailsWith self.nixosModules.offsiteLuks {
+              nixbackup.offsiteLuks = {
+                enable = true;
+                cbkpPackage = stubCbkp;
+                recipient = recipient0;
+                spool = {
+                  hosts = [ "192.0.2.10" ];
+                  knownHostsFile = "/etc/ssh/known_hosts.example";
+                };
+              };
+            }) "offsiteLuks: neither key source set must be refused";
+            assert lib.assertMsg (buildFailsWith self.nixosModules.offsiteLuks {
+              nixbackup.offsiteLuks = {
+                enable = true;
+                cbkpPackage = stubCbkp;
+                recipient = recipient0;
+                spool = {
+                  hosts = [ ];
+                  knownHostsFile = "/etc/ssh/known_hosts.example";
+                  sshKeyFile = "/etc/ssh/offsite-spool-key";
+                };
+              };
+            }) "offsiteLuks: empty spool.hosts must be refused";
+            assert lib.assertMsg (buildFailsWith self.nixosModules.offsiteLuks {
+              nixbackup.offsiteLuks = {
+                enable = true;
+                cbkpPackage = stubCbkp;
+                recipient = recipient0;
+                item.kind = "raw";
+                spool = {
+                  hosts = [ "192.0.2.10" ];
+                  knownHostsFile = "/etc/ssh/known_hosts.example";
+                  sshKeyFile = "/etc/ssh/offsite-spool-key";
+                };
+              };
+            }) "offsiteLuks: kind = \"raw\" must be refused (seal rejects stored-as-is items)";
+            pkgs.runCommand "nixbackup-check-offsite-luks-behaviour"
+              {
+                nativeBuildInputs = [
+                  pkgs.coreutils
+                  pkgs.gnugrep
+                ];
+                inherit script;
+                cbkpStub = stubCbkp;
+              }
+              ''
+                fail() { echo "FAIL - $*" >&2; exit 1; }
+                cp "$script" ./job.sh
+
+                mkdir -p bin outdir cred run state
+                # stub ssh: answers per SSH_CASE (host@IP), the remote command must be the sealed basename, stdin the ciphertext
+                cat > bin/ssh <<'STUB_SSH'
+                #!/bin/sh
+                host=""
+                for a in "$@"; do case "$a" in *@*) host="''${a##*@}" ;; esac; done
+                case " $* " in *" ''${SEALED_NAME:-} "*) : ;; *) echo "stub ssh: remote command is not the sealed filename: $*" >&2; exit 40 ;; esac
+                data=$(cat)
+                [ "$data" = ciphertext ] || { echo "stub ssh: stdin is not the ciphertext" >&2; exit 40; }
+                case " $SSH_CASE" in *" $host=255"*) echo "stub ssh: $host unreachable" >&2; exit 255 ;; esac
+                case " $SSH_CASE" in *" $host=1"*) echo "refused" >&2; exit 1 ;; esac
+                exit 0
+                STUB_SSH
+                chmod +x bin/ssh
+                sed -i "s|${stubCbkp}/bin/cbkp|$PWD/bin/cbkp|" job.sh
+                # the rendered PATH starts with the real openssh bin dir; put the stub ssh first so it wins
+                stubSshBin=$(grep -oE '/nix/store/[A-Za-z0-9]+-openssh-[^": ]*/bin' job.sh | head -1)
+                [ -n "$stubSshBin" ] || fail "no openssh bin dir found in the rendered PATH"
+                sed -i "s|$stubSshBin|$PWD/bin|" job.sh
+                cat > bin/cbkp <<'STUB_CBK'
+                #!/bin/sh
+                case "$1 $2" in
+                  "offsite seal")
+                    mkdir -p "$RUNTIME_DIRECTORY/out"
+                    printf 'ciphertext' > "$RUNTIME_DIRECTORY/out/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.age"
+                    echo "$RUNTIME_DIRECTORY/out/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.age"
+                    ;;
+                  *) echo "unexpected $*" >&2; exit 1 ;;
+                esac
+                STUB_CBK
+                chmod +x bin/cbkp
+                printf 'key\n' > cred/ssh-key
+                run() {
+                  rm -rf outdir run; mkdir -p run state
+                  env -i HOME="$PWD" PATH="$PWD/bin:${pkgs.bash}/bin:/run/current-system/sw/bin" \
+                    RUNTIME_DIRECTORY="$PWD/run" STATE_DIRECTORY="$PWD/state" CREDENTIALS_DIRECTORY="$PWD/cred" \
+                    ITEMS="/nonexistent-items.json" RECIPIENT="age1placeholder" STATE_DIR="$PWD/state" \
+                    SSH_CASE="$1" SEALED_NAME="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.age" \
+                    ${pkgs.bash}/bin/bash ./job.sh > out.log 2>&1
+                }
+
+                # 1. first address unreachable (255), second answers -> success, transport pinned
+                run "192.0.2.10=255" || { cat out.log >&2; fail "second-address push did not succeed"; }
+                grep -q "192.0.2.10 did not answer" out.log || fail "the 255 case was not logged as not-answered"
+                grep -q "StrictHostKeyChecking=yes" job.sh || fail "host key pinning missing from the rendered script"
+                [ -f run/ssh-key ] && [ "$(stat -c %a run/ssh-key)" = "600" ] || fail "the credential key was not installed 0600 in the runtime directory"
+                echo "ok   - first address 255, second answers: success, credential key installed, host key pinned"
+
+                # 2. every address away (255) -> exit 0 (the next run retries)
+                run "192.0.2.10=255 192.0.2.11=255" || { cat out.log >&2; fail "all-away must exit 0"; }
+                grep -q "no spool address answered" out.log || fail "the away line was not logged"
+                echo "ok   - all addresses 255: away line, exit 0"
+
+                # 3. a refusal (1) -> exit 1, never mistaken for away
+                if run "192.0.2.10=1"; then fail "a refusal must fail the unit"; fi
+                grep -q "refused the copy" out.log || fail "the refusal was not named"
+                echo "ok   - refusal exit 1 fails the unit"
+
+                echo "ok   - offsiteLuks: seal + pinned SSH push, three-case exit-code contract holds"
                 echo ok > $out
               '';
         }
