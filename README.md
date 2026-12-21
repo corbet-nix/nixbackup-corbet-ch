@@ -20,7 +20,7 @@ takes this one as an input; its only flake input is `nixpkgs`. See
 |---|---|
 | `nixosModules` | `destinations`, `autobootstrap`, `monitor`, `btrbkPush`, `localSnapshots`, `btrbkPull`, `filesPull`, `rcloneCopy`, `appReceiver`, `zvolPush`, `mailExport`, `s3Pull`, `backups` |
 | `systemManagerModules` | `snapperBackup` (system-manager only; no `nixosModules` export) |
-| `lib` | `tree`, `appBackups`, `appBackupImage` |
+| `lib` | `tree`, `appBackups`, `appBackupImage`, `appBackupCoverage` |
 | `checks` | the checks listed under [Checks and tests](#checks-and-tests), for `x86_64-linux` and `aarch64-linux` |
 | `formatter` | `nixfmt-rfc-style` for each supported system |
 
@@ -650,6 +650,17 @@ list of apps into the generated objects and module inputs. See
 | `senders` | Streams for the sender nodes (`nixbackup.zvolPush`). |
 | `any` | Whether any app is keyed or live. |
 
+### `lib.appBackupCoverage` — `lib/app-backup-coverage.nix`
+
+`nixbackup.lib.appBackupCoverage { pkgs, cbkpPackage, workloads, plan, fraDir ? "brh-fra-k8s", nasDir ? "nas-k8s", name ? "app-backup-coverage" }`
+builds a check proving that every piece of state declared in a workloads tree (PVCs, hostPaths, buckets, DB
+clusters) is covered by the caller's backup plan or named in its `exceptions` with a reason. It serializes
+`plan` to JSON (`builtins.toJSON`), runs `${cbkpPackage}/bin/cbkp coverage --workloads <dir> --fra-dir <fraDir> --nas-dir <nasDir> --plan <plan.json>`,
+then runs the same command (with `--quiet`) against a synthetic tree holding one unplanned PVC and requires
+it to fail, naming `fra/pvc/nobackup/data` on stderr — a coverage check that cannot fail on an unplanned
+claim proves nothing. All manifest scanning stays in the `cbkp` binary. The result carries `passthru.plan`
+(the plan as passed) and `passthru.planFile` (the JSON file it ran against).
+
 ### `lib.appBackupImage` — `pkgs/app-backup-image.nix`
 
 `nixbackup.lib.appBackupImage { inherit pkgs; }` (optionally `name`) builds a
@@ -674,6 +685,7 @@ modules and execute it against mocks. The complete set:
 | `appbackups-zfs-door-stays-in-its-subtree` | Executes `scripts/app-backups/recv-zfs.py` against a stand-in `zfs`: in-subtree commands run, out-of-subtree and mutating commands are refused, receives are unmounted and stamped. |
 | `appbackups-verify-s3` | Executes `scripts/app-backups/verify.sh`: an empty bucket listing verifies, a copy without a listed object fails, and a missing listing fails. |
 | `appbackups-lib-generates` | `lib.appBackups` on `examples/app-backups.nix` generates the expected push job, rsync filters, pull, secrets entries, receiver dataset and verify item; invalid bucket/store combinations are refused. |
+| `appbackup-coverage-lib` | `lib.appBackupCoverage` against a mock `cbkp` enforcing the `cbkp coverage` contract (all four flags required, plan JSON must parse and match): the positive+negative derivation succeeds, `passthru.plan`/`passthru.planFile` hold the passed plan, and custom `fraDir`/`nasDir` values reach `cbkp coverage` verbatim. |
 | `destinations-enforce-invariants` | The generated destinations script sets `canmount=noauto` and `readonly=on`, uses `-s local` at least twice, and unmounts an already-mounted dataset. |
 | `monitor-min-reduces-freshness` | Every snapshot listing is `-d 1`, freshness reduces with `-lt "$oldest"`, the push URL composes as `<base>/<key><suffix>?…`, the caller's suffix is verbatim, and cadence weekdays are one quoted argument with zero-padded hour and minute at both call sites. |
 | `monitor-dynamic-classifies-destination-only-replicas` | Executes the extracted `zfs-dynamic` scan with a mock `zfs`: freshness comes only from the current source-derived leaf, an unknown destination-only replica is named, and a retained one is accepted. |

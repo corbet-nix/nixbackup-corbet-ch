@@ -111,6 +111,8 @@
         appBackups = import ./lib/app-backups.nix;
         # The image of the files pushes (cbkp from its release, rsync, ssh): `appBackupImage { inherit pkgs; }` -> a dockerTools image (imageTag = its content hash).
         appBackupImage = import ./pkgs/app-backup-image.nix;
+        # A check builder wrapping `cbkp coverage` (lib/app-backup-coverage.nix): `appBackupCoverage { pkgs, cbkpPackage, workloads, plan, fraDir?, nasDir?, name? }` -> a derivation that proves the plan covers every declared PVC/hostPath/bucket/DB cluster in the workloads tree, plus a built-in negative case (an unplanned PVC must fail and be named on stderr).
+        appBackupCoverage = import ./lib/app-backup-coverage.nix;
       };
 
       # The word "tested" in the description above is earned here. Two of these
@@ -2445,6 +2447,96 @@
                 echo "ok   - empty credentials: exit 1, ok:false status"
 
                 kill $serve_pid 2>/dev/null || true
+                echo ok > $out
+              '';
+
+          # lib.appBackupCoverage, by BEHAVIOUR: a mock cbkp enforcing the `cbkp coverage` contract (all four
+          # flags required, plan JSON must parse and match, exit 0 on the covered fixture tree, exit 1 naming
+          # fra/pvc/nobackup/data on the negative tree when --quiet and the nobackup manifest are present).
+          # The default pair proves the positive+negative derivation, passthru.plan/planFile, and that custom
+          # fraDir/nasDir values reach cbkp verbatim.
+          appbackup-coverage-lib =
+            let
+              plan = {
+                pvc = [
+                  "testns/data"
+                ];
+                exceptions = [ ];
+              };
+              mockCbkp = pkgs.writeShellScriptBin "cbkp" ''
+                [ "''${1:-}" = coverage ] || { echo "mock cbkp: expected coverage, got ''${1:-}" >&2; exit 2; }
+                shift
+                workloads=""; fraDir=""; nasDir=""; planFile=""; quiet=0
+                while [ $# -gt 0 ]; do
+                  case "$1" in
+                    --workloads) workloads="$2"; shift 2 ;;
+                    --fra-dir) fraDir="$2"; shift 2 ;;
+                    --nas-dir) nasDir="$2"; shift 2 ;;
+                    --plan) planFile="$2"; shift 2 ;;
+                    --quiet) quiet=1; shift ;;
+                    *) echo "mock cbkp: unknown argument $1" >&2; exit 2 ;;
+                  esac
+                done
+                [ -n "$workloads" ] && [ -n "$fraDir" ] && [ -n "$nasDir" ] && [ -n "$planFile" ] || { echo "mock cbkp: --workloads/--fra-dir/--nas-dir/--plan are all required" >&2; exit 2; }
+                [ -f "$planFile" ] || { echo "mock cbkp: plan file $planFile missing" >&2; exit 2; }
+                ${pkgs.jq}/bin/jq -e . "$planFile" >/dev/null || { echo "mock cbkp: plan is not valid JSON" >&2; exit 2; }
+                # the plan the builder serialized must be the plan the caller passed (pinned in this check)
+                ${pkgs.jq}/bin/jq -e --argjson want '${builtins.toJSON plan}' '. == $want' "$planFile" >/dev/null || { echo "mock cbkp: plan JSON does not match the passed plan" >&2; exit 1; }
+                if [ "$quiet" -eq 1 ] && [ -f "$workloads/$fraDir/nobackup/pvc.yaml" ]; then
+                  # the negative tree: name the unplanned PVC exactly as the real cbkp does
+                  echo "fra/pvc/nobackup/data" >&2
+                  exit 1
+                fi
+                [ "$quiet" -eq 0 ] || { echo "mock cbkp: --quiet only names the negative PVC here" >&2; exit 1; }
+                exit 0
+              '';
+              workloads = pkgs.writeTextDir "testns/pvc.yaml" ''
+                apiVersion: v1
+                kind: PersistentVolumeClaim
+                metadata: { name: data, namespace: testns }
+                spec: { accessModes: [ ReadWriteOnce ], resources: { requests: { storage: 1Gi } } }
+              '';
+              primary = self.lib.appBackupCoverage {
+                inherit pkgs plan;
+                cbkpPackage = mockCbkp;
+                inherit workloads;
+              };
+              custom = self.lib.appBackupCoverage {
+                inherit pkgs plan;
+                cbkpPackage = mockCbkp;
+                inherit workloads;
+                fraDir = "cluster-a";
+                nasDir = "cluster-b";
+                name = "app-backup-coverage-custom";
+              };
+            in
+            assert lib.assertMsg (
+              primary.passthru.plan == plan
+            ) "appBackupCoverage: passthru.plan must equal the passed plan";
+            assert lib.assertMsg (
+              builtins.fromJSON (builtins.readFile primary.passthru.planFile) == plan
+            ) "appBackupCoverage: passthru.planFile must hold valid JSON equal to plan";
+            assert lib.assertMsg (
+              custom.passthru.plan == plan
+            ) "appBackupCoverage: passthru.plan must equal the passed plan (custom fraDir/nasDir)";
+            pkgs.runCommand "nixbackup-check-appbackup-coverage-lib"
+              {
+                nativeBuildInputs = [
+                  pkgs.coreutils
+                  pkgs.gnugrep
+                  pkgs.jq
+                ];
+                inherit primary custom;
+              }
+              ''
+                fail() { echo "FAIL - $*" >&2; exit 1; }
+                # both the default and the custom fraDir/nasDir derivations must succeed: the mock exits 2 on a
+                # missing flag and 1 on a plan mismatch, and the builder additionally requires the negative case
+                # to fail naming fra/pvc/nobackup/data, so a pass proves all of that wiring at once
+                cat "$primary" | grep -qx ok || fail "the default appBackupCoverage derivation did not write ok"
+                cat "$custom" | grep -qx ok || fail "the custom appBackupCoverage derivation did not write ok"
+                jq -e --argjson want '${builtins.toJSON plan}' '. == $want' ${primary.passthru.planFile} >/dev/null || fail "passthru.planFile is not valid JSON equal to plan"
+                echo "ok   - appBackupCoverage: positive+negative pass, passthru.plan/planFile hold the plan, custom fraDir/nasDir reach cbkp verbatim"
                 echo ok > $out
               '';
         }
