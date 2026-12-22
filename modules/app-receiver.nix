@@ -48,6 +48,10 @@ let
     has() { zfs list -H -o name "$1" >/dev/null 2>&1; }
     setp() { [ "$(zfs get -H -o value "$2" "$1")" = "$3" ] || zfs set "$2=$3" "$1" || echo "$1: cannot set $2=$3" >&2; }
     rc=0
+    # mounted <dataset> <mountpoint>: every mount on that place is this dataset. A dataset can be mounted twice on one place, and
+    # findmnt then prints one line per mount. The order does not say which one is visible (a moved mount keeps its old id), so
+    # anything else in the list refuses.
+    mounted() { [ "$(findmnt -n -o SOURCE -M "$2" 2>/dev/null | sort -u)" = "$1" ]; }
     # mk <dataset> <mountpoint> <owner> <marker file>: a writable copy dataset, mounted, with its marker
     mk() {
       local ds=$1 mp=$2 owner=$3 marker=$4
@@ -57,9 +61,9 @@ let
         echo "$ds: created at $mp"
       fi
       setp "$ds" mountpoint "$mp"; setp "$ds" canmount on; setp "$ds" readonly off
-      if [ "$(findmnt -n -o SOURCE -M "$mp" 2>/dev/null)" != "$ds" ]; then
+      if ! mounted "$ds" "$mp"; then
         zfs mount "$ds" 2>/dev/null
-        [ "$(findmnt -n -o SOURCE -M "$mp" 2>/dev/null)" = "$ds" ] || { echo "$ds: not mounted at $mp: left without its marker" >&2; rc=1; return 1; }
+        mounted "$ds" "$mp" || { echo "$ds: not mounted at $mp: left without its marker" >&2; rc=1; return 1; }
       fi
       chown "$owner" "$mp" && chmod 0700 "$mp"
       mkdir -p "$(dirname "$mp/$marker")"

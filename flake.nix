@@ -702,6 +702,56 @@
           #    set LOCALLY, because a local property beats one carried in by a
           #    received stream; dropping `-s local` would look identical in review
           #    and quietly stop working.
+          # The receiver's layout script (app-backups-layout), EXECUTED with stand-ins for zfs, findmnt and chown: a dataset mounted
+          # twice on its mount point (findmnt prints both) is mounted; a place that also holds another file system, listed after or
+          # before it (an older mount moved over it is listed first and is the visible one), or nothing, gets no marker.
+          appbackups-layout-takes-only-the-dataset =
+            let
+              script =
+                (lib.nixosSystem {
+                  inherit system;
+                  modules = [
+                    self.nixosModules.appReceiver
+                    bareStubs
+                    {
+                      nixbackup.appReceiver = {
+                        enable = true;
+                        files.apps = [
+                          {
+                            dataset = "tank/files/notes";
+                            mount = "/@work@/notes";
+                          }
+                        ];
+                      };
+                    }
+                  ];
+                }).config.systemd.services.app-backups-layout.serviceConfig.ExecStart.text;
+            in
+            pkgs.runCommand "nixbackup-check-appbackups-layout"
+              {
+                inherit script;
+                passAsFile = [ "script" ];
+              }
+              ''
+                mkdir bin notes
+                printf '#!/bin/sh\n[ "$1" != mount ]\n' > bin/zfs
+                printf '#!/bin/sh\ncat "$MOUNTS"\n' > bin/findmnt
+                printf '#!/bin/sh\nexit 0\n' > bin/chown
+                chmod +x bin/*
+                sed -e "s|^export PATH=.*|export PATH=$PWD/bin:$PATH|" -e "s|/@work@|$PWD|g" "$scriptPath" > layout.sh
+                export MOUNTS=$PWD/mounts
+                marker=notes/.app-backup-dataset
+                run() { printf '%s\n' "$@" > mounts; rm -f "$marker"; bash layout.sh; }
+                ok() { if run "$@" && [ -e "$marker" ]; then echo "ok   — mounted: $*"; else echo "FAIL — not taken as mounted: $*" >&2; exit 1; fi; }
+                no() { if run "$@" || [ -e "$marker" ]; then echo "FAIL — taken as mounted: $*" >&2; exit 1; fi; echo "ok   — refused: $*"; }
+                ok tank/files/notes
+                ok tank/files/notes tank/files/notes
+                no tank/files/notes tank/other
+                no tank/other tank/files/notes
+                no
+                echo "all assertions held" > $out
+              '';
+
           # The stream receiver's forced command (scripts/app-backups/recv-zfs.py), EXECUTED against a stand-in `zfs`: what znapzend
           # asks inside the sender's own subtree runs (and a receive is never mounted, and is stamped), everything else is refused.
           appbackups-zfs-door-stays-in-its-subtree =
