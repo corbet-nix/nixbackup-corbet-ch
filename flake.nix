@@ -126,6 +126,8 @@
         # Per-app backups from ONE declared list (lib/app-backups.nix): the Kubernetes objects of the senders and the receiver, the
         # secrets-sync entries, the receiver's and the senders' module values, a generated table. `appBackups { inherit lib; } { apps; site; }`.
         appBackups = import ./lib/app-backups.nix;
+        # The released backup program itself, for a unit that runs one of its commands (releases.nix pins it): `cbkp { inherit pkgs; }`.
+        cbkp = import ./pkgs/cbkp.nix;
         # The image of the files pushes (cbkp from its release, rsync, ssh): `appBackupImage { inherit pkgs; }` -> a dockerTools image (imageTag = its content hash).
         appBackupImage = import ./pkgs/app-backup-image.nix;
         # A check builder wrapping `cbkp coverage` (lib/app-backup-coverage.nix): `appBackupCoverage { pkgs, cbkpPackage, workloads, plan, fraDir?, nasDir?, name? }` -> a derivation that proves the plan covers every declared PVC/hostPath/bucket/DB cluster in the workloads tree, plus a built-in negative case (an unplanned PVC must fail and be named on stderr).
