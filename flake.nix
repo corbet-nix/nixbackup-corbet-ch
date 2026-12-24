@@ -1245,17 +1245,11 @@
                   "get -s local -Ho name,value org.nixbackup:enabled -r -t filesystem,volume example-hot")
                     printf '%s\n' 'example-hot/data on'
                     ;;
-                  "get -Ho value org.nixbackup:destination example-hot/data")
-                    printf '%s\n' 'example-cold/backups/data'
+                  "get -Ho name,value org.nixbackup:destination example-hot/data")
+                    printf '%s\t%s\n' example-hot/data example-cold/backups/data
                     ;;
                   "list -H -o name -r -t filesystem,volume example-hot/data")
                     printf '%s\n' 'example-hot/data' 'example-hot/data/live'
-                    ;;
-                  "list -H -o name example-cold/backups/data")
-                    printf '%s\n' 'example-cold/backups/data'
-                    ;;
-                  "list -H -o name example-cold/backups/data/live")
-                    printf '%s\n' 'example-cold/backups/data/live'
                     ;;
                   "list -H -o name -r -t filesystem,volume example-cold/backups/data")
                     printf '%s\n' \
@@ -1264,8 +1258,8 @@
                       'example-cold/backups/data/orphan' \
                       'example-cold/backups/data/retained'
                     ;;
-                  "list -t snapshot -H -o creation -p -d 1 example-cold/backups/data/live")
-                    printf '%s\n' 200
+                  "list -t snapshot -H -o name,creation -p -d 1 example-cold/backups/data/live")
+                    printf '%s\t%s\n' example-cold/backups/data/live@a 100 example-cold/backups/data/live@b 200
                     ;;
                   *)
                     printf 'unexpected mock zfs call: %s\n' "$*" >&2
@@ -1279,6 +1273,7 @@
                   lib.makeBinPath [
                     pkgs.coreutils
                     pkgs.gawk
+                    pkgs.gnused
                   ]
                 }"
                 fail=""
@@ -1299,6 +1294,20 @@
                   echo "FAIL — structural finding was '$fail', wanted '$want'" >&2
                   exit 1
                 fi
+
+                # declared plans: the pool is not searched and no property is read; a declared source that is gone is named
+                sed -i 's|^\( *\)declare -A ZDECLARED=()$|\1declare -A ZDECLARED=([example-hot/data]=example-cold/backups/data [example-hot/gone]=example-cold/backups/gone)|' dynamic-scan.sh
+                sed -i 's|^  "get .*|  "get "*)\n    echo "a property was read for declared plans: $*" >\&2; exit 90 ;;\n  "unused")|' mockbin/zfs
+                sed -i 's|"list -H -o name -r -t filesystem,volume example-hot/data")|"list -H -o name -r -t filesystem,volume example-hot/data example-hot/gone")|' mockbin/zfs
+                sed -i 's|"list -H -o name -r -t filesystem,volume example-cold/backups/data")|"list -H -o name -r -t filesystem,volume example-cold/backups/data example-cold/backups/gone")|' mockbin/zfs
+                fail=""
+                oldest=""
+                . ./dynamic-scan.sh
+                [ "$oldest" = 200 ] && [ "$fail" = ' example-cold/backups/data/orphan(destination-only) example-hot/gone(missing-source)' ] || {
+                  echo "FAIL — declared plans: oldest=$oldest findings '$fail'" >&2
+                  exit 1
+                }
+                echo "ok   — declared plans are read without a search"
 
                 echo "destination-only lifecycle is classified correctly" > $out
               '';
@@ -1348,23 +1357,17 @@
                   "get -s local -Ho name,value org.nixbackup:enabled -r -t filesystem,volume example-hot")
                     printf '%s\n' 'example-hot/data on'
                     ;;
-                  "get -Ho value org.nixbackup:destination example-hot/data")
-                    printf '%s\n' 'example-cold/backups/data'
+                  "get -Ho name,value org.nixbackup:destination example-hot/data")
+                    printf '%s\t%s\n' example-hot/data example-cold/backups/data
                     ;;
                   "list -H -o name -r -t filesystem,volume example-hot/data")
                     printf '%s\n' 'example-hot/data' 'example-hot/data/live' 'example-hot/data/new'
                     ;;
-                  "list -H -o name example-cold/backups/data")
-                    printf '%s\n' 'example-cold/backups/data'
-                    ;;
-                  "list -H -o name example-cold/backups/data/live")
-                    printf '%s\n' 'example-cold/backups/data/live'
-                    ;;
                   "list -H -o name -r -t filesystem,volume example-cold/backups/data")
                     printf '%s\n' 'example-cold/backups/data' 'example-cold/backups/data/live'
                     ;;
-                  "list -t snapshot -H -o creation -p -d 1 example-cold/backups/data/live")
-                    printf '%s\n' 200
+                  "list -t snapshot -H -o name,creation -p -d 1 example-cold/backups/data/live")
+                    printf '%s\t%s\n' example-cold/backups/data/live@a 100 example-cold/backups/data/live@b 200
                     ;;
                   *)
                     # a dataset that does not exist: zfs says so on stderr and exits 1

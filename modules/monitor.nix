@@ -273,6 +273,16 @@ let
         description = "kind zfs-dynamic only: see `nixbackup.autobootstrap.destinationProperty` -- keep the two in sync.";
       };
 
+      declaredDestinations = lib.mkOption {
+        type = lib.types.attrsOf lib.types.str;
+        default = { };
+        description = ''
+          kind zfs-dynamic only: plan root → destination, as declared by whatever writes the plans (the same meaning as
+          `nixbackup.autobootstrap.declaredDestinations`). When not empty these are the plan roots: `scanRoot` is not searched and no
+          destination property is read, which on a large pool saves a walk of every dataset.
+        '';
+      };
+
       scanRoot = lib.mkOption {
         type = lib.types.str;
         default = "";
@@ -726,32 +736,66 @@ in
                   return 1
                 }
 
-                # Ground truth, never a hand-list: every plan root actually
-                # declared via the enabled-property, discovered fresh on every
-                # single evaluation. Every recursive read names its types: without them
-                # `zfs get -r` (and `zfs list -r` on a pool with listsnapshots=on) walks
-                # every snapshot, for minutes on a large pool, and writers wait.
-                mapfile -t ZP_ROOTS < <(zfs get -s local -Ho name,value ${lib.escapeShellArg t.enabledProperty} -r -t filesystem,volume ${lib.escapeShellArg t.scanRoot} 2>/dev/null | awk '$2=="on"{print $1}')
-                if [ "''${#ZP_ROOTS[@]}" -eq 0 ]; then
-                  fail="$fail no-plans-found-via-${t.enabledProperty}"
+                # The plan roots and their destinations: the declared ones if the target declares them, else discovered fresh on every
+                # single evaluation from the enabled-property under scanRoot.
+                #
+                # Every `zfs list` and `zfs get` holds the pool's configuration lock dataset by dataset and reads from disk under it, so
+                # writers of the pool wait: the reads are few, each one names all its datasets at once, and each names its types (without
+                # them `zfs get -r`, and `zfs list -r` on a pool with listsnapshots=on, walk every snapshot).
+                declare -A ZDECLARED=(${lib.concatStringsSep " " (lib.mapAttrsToList (src: dst: "[${lib.escapeShellArg src}]=${lib.escapeShellArg dst}") t.declaredDestinations)})
+                declare -A ZDSTOF=()
+                ZP_ROOTS=()
+                if [ "''${#ZDECLARED[@]}" -gt 0 ]; then
+                  mapfile -t ZP_ROOTS < <(printf '%s\n' "''${!ZDECLARED[@]}" | sort)
+                  for zroot in "''${ZP_ROOTS[@]}"; do ZDSTOF["$zroot"]=''${ZDECLARED[$zroot]}; done
+                else
+                  mapfile -t ZP_ROOTS < <(zfs get -s local -Ho name,value ${lib.escapeShellArg t.enabledProperty} -r -t filesystem,volume ${lib.escapeShellArg t.scanRoot} 2>/dev/null | awk '$2=="on"{print $1}')
+                  if [ "''${#ZP_ROOTS[@]}" -eq 0 ]; then
+                    fail="$fail no-plans-found-via-${t.enabledProperty}"
+                  else
+                    while IFS=$'\t' read -r zroot zdst; do
+                      ZDSTOF["$zroot"]=$zdst
+                    done < <(zfs get -Ho name,value ${lib.escapeShellArg t.destinationProperty} "''${ZP_ROOTS[@]}" 2>/dev/null)
+                  fi
                 fi
 
+                ZROOTS=()
+                ZDSTS=()
                 for zroot in "''${ZP_ROOTS[@]:-}"; do
                   [ -z "$zroot" ] && continue
                   is_excluded "$zroot" && continue
-                  zdst=$(zfs get -Ho value ${lib.escapeShellArg t.destinationProperty} "$zroot" 2>/dev/null)
+                  zdst=''${ZDSTOF[$zroot]:-}
                   if [ -z "$zdst" ] || [ "$zdst" = "-" ]; then
                     fail="$fail $zroot(no-destination-property)"
                     continue
                   fi
+                  ZROOTS+=("$zroot")
+                  ZDSTS+=("$zdst")
+                done
 
-                  # Snapshot the live source membership ONCE. It drives all three
-                  # decisions below: expected destination membership, active leaf
-                  # freshness, and the reverse destination-only diff. Reading the
-                  # destination as the freshness authority makes a safely retained
-                  # replica look like a stalled active source after that source is
-                  # deliberately retired.
-                  mapfile -t ZSRC_ALL < <(zfs list -H -o name -r -t filesystem,volume "$zroot" 2>/dev/null)
+                # The live membership of both sides, ONCE, in one listing each. It drives all three decisions below: expected
+                # destination membership, active leaf freshness, and the reverse destination-only diff. Reading the destination as the
+                # freshness authority makes a safely retained replica look like a stalled active source after that source is
+                # deliberately retired. A dataset that does not exist is reported by zfs on stderr and simply missing from the list.
+                ZSRC_LIST=()
+                ZDST_LIST=()
+                if [ "''${#ZROOTS[@]}" -gt 0 ]; then
+                  mapfile -t ZSRC_LIST < <(zfs list -H -o name -r -t filesystem,volume "''${ZROOTS[@]}" 2>/dev/null)
+                  mapfile -t ZDST_LIST < <(zfs list -H -o name -r -t filesystem,volume "''${ZDSTS[@]}" 2>/dev/null)
+                fi
+                declare -A ZHAVE=()
+                for zds in "''${ZDST_LIST[@]:-}"; do [ -z "$zds" ] || ZHAVE["$zds"]=1; done
+
+                ZLEAVES=()
+                for zi in "''${!ZROOTS[@]}"; do
+                  zroot=''${ZROOTS[$zi]}
+                  zdst=''${ZDSTS[$zi]}
+                  ZSRC_ALL=()
+                  for src_ds in "''${ZSRC_LIST[@]:-}"; do
+                    case "$src_ds" in "$zroot"|"$zroot"/*) ZSRC_ALL+=("$src_ds") ;; esac
+                  done
+                  # only a declared root can be absent: a discovered one has just been read
+                  [ "''${#ZSRC_ALL[@]}" -gt 0 ] || fail="$fail $zroot(missing-source)"
                   declare -A ZEXPECTED=()
 
                   # ── structural completeness: every source child must exist at dest ──
@@ -761,7 +805,7 @@ in
                     zrel="''${src_ds#"$zroot"}"
                     zdst_ds="$zdst$zrel"
                     ZEXPECTED["$zdst_ds"]=1
-                    zfs list -H -o name "$zdst_ds" >/dev/null 2>&1 || fail="$fail $zdst_ds(missing-on-dest)"
+                    [ -n "''${ZHAVE[$zdst_ds]+x}" ] || fail="$fail $zdst_ds(missing-on-dest)"
                     # NO `tail -n +2`. `zfs list -r` emits the ROOT first, so dropping line 1 makes
                     # this check blind to the plan root itself: when the destination ROOT is what is
                     # missing, every child is missing too, and the alarm names an arbitrary CHILD as
@@ -779,9 +823,8 @@ in
                   # retained historical replica. This is what turns an unplanned
                   # source deletion red with the exact path, instead of silently
                   # accepting it or misreporting it later as generic staleness. ──
-                  mapfile -t ZDST_ALL < <(zfs list -H -o name -r -t filesystem,volume "$zdst" 2>/dev/null)
-                  for zds in "''${ZDST_ALL[@]:-}"; do
-                    [ -z "$zds" ] && continue
+                  for zds in "''${ZDST_LIST[@]:-}"; do
+                    case "$zds" in "$zdst"|"$zdst"/*) ;; *) continue ;; esac
                     is_excluded "$zds" && continue
                     is_retained_destination "$zds" && continue
                     [ -n "''${ZEXPECTED[$zds]+x}" ] || fail="$fail $zds(destination-only)"
@@ -803,12 +846,30 @@ in
                     [ "$is_leaf" -eq 1 ] || continue
                     zrel="''${src_ds#"$zroot"}"
                     zdst_ds="$zdst$zrel"
-                    e=$(zfs list -t snapshot -H -o creation -p -d 1 "$zdst_ds" 2>/dev/null | sort -n | tail -1) || e=""
-                    if [ -z "$e" ]; then fail="$fail $zdst_ds(no-snapshot)"; continue; fi
-                    if [ -z "$oldest" ] || [ "$e" -lt "$oldest" ]; then oldest="$e"; fi
+                    if [ -n "''${ZHAVE[$zdst_ds]+x}" ]; then
+                      ZLEAVES+=("$zdst_ds")
+                    else
+                      fail="$fail $zdst_ds(no-snapshot)"
+                    fi
                   done
                   unset ZEXPECTED
                 done
+
+                # The newest snapshot of every leaf, all leaves in ONE listing, their own snapshots only (-d 1).
+                declare -A ZNEWEST=()
+                if [ "''${#ZLEAVES[@]}" -gt 0 ]; then
+                  while IFS=$'\t' read -r zds e; do
+                    ZNEWEST["$zds"]=$e
+                  done < <(zfs list -t snapshot -H -o name,creation -p -d 1 "''${ZLEAVES[@]}" 2>/dev/null \
+                    | awk -F'\t' '{ d = $1; sub(/@.*/, "", d); if ($2 + 0 > n[d] + 0) n[d] = $2 } END { for (d in n) printf "%s\t%s\n", d, n[d] }')
+                fi
+                for zds in "''${ZLEAVES[@]:-}"; do
+                  [ -z "$zds" ] && continue
+                  e=''${ZNEWEST[$zds]:-}
+                  if [ -z "$e" ]; then fail="$fail $zds(no-snapshot)"; continue; fi
+                  if [ -z "$oldest" ] || [ "$e" -lt "$oldest" ]; then oldest="$e"; fi
+                done
+                unset ZHAVE ZNEWEST ZDSTOF ZDECLARED
 
                 # ZFS_DYNAMIC_SCAN_END
                 ${lib.optionalString (t.cadence != null) ''

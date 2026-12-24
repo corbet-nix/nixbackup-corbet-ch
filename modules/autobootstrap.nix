@@ -108,8 +108,9 @@ in
         stored `destinationProperty`: the replication tool rewrites that property only when its own
         plan sync runs, and a bootstrap that runs first would seed a full copy at the OLD path of a mirror
         that was just moved (`zfs rename`, snapshots kept). A root listed here is also seeded when its
-        `enabledProperty` is not stored yet (a plan added in the same deploy). Empty: the stored property
-        is the only source, as before.
+        `enabledProperty` is not stored yet (a plan added in the same deploy). When not empty these are
+        the only plan roots: `sourcePool` is not searched for stored plans, which on a large pool saves a
+        walk of every dataset. Empty: the plans are the datasets that store `enabledProperty`.
       '';
     };
 
@@ -174,46 +175,69 @@ in
           return 1
         }
 
-        mapfile -t ROOTS < <(zfs get -s local -Ho name,value ${lib.escapeShellArg cfg.enabledProperty} -r -t filesystem,volume ${lib.escapeShellArg cfg.sourcePool} 2>/dev/null | awk '$2=="on"{print $1}')
-        # The declared destinations (declaredDestinations): they win over the stored property, and a declared root is seeded even
-        # before its plan properties are stored.
+        # Every `zfs list` and `zfs get` holds the pool's configuration lock dataset by dataset and writers of the pool wait: the plan
+        # roots are the declared ones when there are any, each read names all its datasets at once and names its types (never a walk
+        # over snapshots).
         declare -A DECLARED=(${lib.concatStringsSep " " (lib.mapAttrsToList (src: dst: "[${lib.escapeShellArg src}]=${lib.escapeShellArg dst}") cfg.declaredDestinations)})
-        for root in "''${!DECLARED[@]}"; do
-          printf '%s\n' "''${ROOTS[@]:-}" | grep -qxF -- "$root" || ROOTS+=("$root")
-        done
+        declare -A DSTOF=()
+        ROOTS=()
+        if [ "''${#DECLARED[@]}" -gt 0 ]; then
+          mapfile -t ROOTS < <(printf '%s\n' "''${!DECLARED[@]}" | sort)
+          for root in "''${ROOTS[@]}"; do DSTOF["$root"]=''${DECLARED[$root]}; done
+        else
+          mapfile -t ROOTS < <(zfs get -s local -Ho name,value ${lib.escapeShellArg cfg.enabledProperty} -r -t filesystem,volume ${lib.escapeShellArg cfg.sourcePool} 2>/dev/null | awk '$2=="on"{print $1}')
+          if [ "''${#ROOTS[@]}" -gt 0 ]; then
+            while IFS=$'\t' read -r root dst; do
+              DSTOF["$root"]=$dst
+            done < <(zfs get -Ho name,value ${lib.escapeShellArg cfg.destinationProperty} "''${ROOTS[@]}" 2>/dev/null)
+          fi
+        fi
 
         if [ "''${#ROOTS[@]}" -eq 0 ]; then
           echo "nixbackup-autobootstrap: no plan roots found via ${cfg.enabledProperty}=on under ${cfg.sourcePool} -- nothing to do"
           exit 0
         fi
 
-        # Collect every missing (source, destination) pair across all plans
-        # FIRST, then sort shallowest path first -- so a parent lands before
-        # a child that depends on it already existing.
-        missing=()
-        for root in "''${ROOTS[@]:-}"; do
-          [ -z "$root" ] && continue
+        SRCS=()
+        DSTS=()
+        for root in "''${ROOTS[@]}"; do
           is_excluded "$root" && continue
-
-          dst=''${DECLARED[$root]:-}
-          [ -n "$dst" ] || dst=$(zfs get -Ho value ${lib.escapeShellArg cfg.destinationProperty} "$root" 2>/dev/null)
+          dst=''${DSTOF[$root]:-}
           if [ -z "$dst" ] || [ "$dst" = "-" ]; then
             echo "nixbackup-autobootstrap: WARN $root has no ${cfg.destinationProperty} property -- skipped" >&2
             continue
           fi
+          SRCS+=("$root")
+          DSTS+=("$dst")
+        done
 
-          # The plan root itself may be missing at the destination too, not
-          # just a child under it.
-          zfs list -H -o name "$dst" >/dev/null 2>&1 || missing+=("$root:$dst")
+        # Both sides in one listing each. A dataset that does not exist is reported by zfs on stderr and missing from the list.
+        SRC_LIST=()
+        declare -A HAVE=()
+        if [ "''${#SRCS[@]}" -gt 0 ]; then
+          mapfile -t SRC_LIST < <(zfs list -H -o name -r -t filesystem,volume "''${SRCS[@]}" 2>/dev/null)
+          while IFS= read -r ds; do
+            HAVE["$ds"]=1
+          done < <(zfs list -H -o name -r -t filesystem,volume "''${DSTS[@]}" 2>/dev/null)
+        fi
 
-          while IFS= read -r src_ds; do
-            [ -z "$src_ds" ] && continue
+        # Collect every missing (source, destination) pair across all plans
+        # FIRST, then sort shallowest path first -- so a parent lands before
+        # a child that depends on it already existing.
+        missing=()
+        for i in "''${!SRCS[@]}"; do
+          root=''${SRCS[$i]}
+          dst=''${DSTS[$i]}
+          # The plan root itself may be missing at the destination too, not just
+          # a child under it.
+          [ -n "''${HAVE[$dst]+x}" ] || missing+=("$root:$dst")
+          for src_ds in "''${SRC_LIST[@]:-}"; do
+            case "$src_ds" in "$root"/*) ;; *) continue ;; esac
             is_excluded "$src_ds" && continue
             rel="''${src_ds#"$root"}"
             dst_ds="$dst$rel"
-            zfs list -H -o name "$dst_ds" >/dev/null 2>&1 && continue
-            missing+=("$src_ds:$dst_ds")
-          done < <(zfs list -H -o name -r -t filesystem,volume "$root" 2>/dev/null | tail -n +2)
+            [ -n "''${HAVE[$dst_ds]+x}" ] || missing+=("$src_ds:$dst_ds")
+          done
         done
 
         if [ "''${#missing[@]}" -gt 0 ]; then
