@@ -1313,23 +1313,88 @@
               '';
 
           # `zfs get -r` walks every snapshot unless a type is named (`zfs list -r` too, on a pool with listsnapshots=on):
-          # minutes on a large pool, during which writers wait. No unit does that.
+          # minutes on a large pool, during which writers wait. No unit does that: every `zfs get` or `zfs list` with -r or -d,
+          # alone or among other letters, names its types with -t. Read: the scripts of ALL units the modules add.
+          # Not seen: a command whose program or verb comes from a variable ($ZFS, zfs "$verb"), and a script file a unit only points to.
           recursive-reads-do-not-walk-snapshots =
+            let
+              bare = lib.nixosSystem {
+                inherit system;
+                modules = [ bareStubs ];
+              };
+              scriptsOf =
+                u:
+                [
+                  (u.script or "")
+                  (u.preStart or "")
+                  (u.postStart or "")
+                  (u.preStop or "")
+                  (u.postStop or "")
+                ]
+                ++ map (e: e.text or "") (
+                  lib.concatMap (n: lib.toList (u.serviceConfig.${n} or [ ])) [
+                    "ExecStartPre"
+                    "ExecStart"
+                    "ExecStartPost"
+                    "ExecStop"
+                  ]
+                );
+              names = c: builtins.attrNames c.config.systemd.services;
+              # joins continued lines, then cuts every command at its first unquoted ; | & or )
+              scanner = pkgs.writeText "recursive-reads.awk" ''
+                { line = line $0; if (sub(/\\$/, " ", line)) next }
+                line ~ /^[ \t]*#/ { line = ""; next }
+                {
+                  rest = line; line = ""
+                  while (match(rest, /zfs[ \t]+(get|list)/)) {
+                    rest = substr(rest, RSTART); quote = ""
+                    for (i = 1; i <= length(rest); i++) {
+                      c = substr(rest, i, 1)
+                      if (quote != "") { if (c == quote) quote = "" }
+                      else if (c == "\"" || c == sprintf("%c", 39)) quote = c
+                      else if (c == ";" || c == "|" || c == "&" || c == ")") break
+                    }
+                    command = substr(rest, 1, i - 1)
+                    if (command ~ /[ \t]-[A-Za-z]*[rd][A-Za-z]*($|[^A-Za-z_-])/) {
+                      reads++
+                      if (command !~ /[ \t]-[A-Za-z]*t[ \t]/) { bad++; print "without a type: " command }
+                    }
+                    rest = substr(rest, 4)
+                  }
+                }
+                END { print "recursive reads: " reads + 0; exit (bad > 0 || reads == 0) }
+              '';
+            in
             pkgs.runCommand "nixbackup-check-recursive-reads"
               {
-                scripts = lib.concatStringsSep "\n" [
-                  units.nixbackup-monitor.script
-                  units.nixbackup-autobootstrap.script
-                  units.nixbackup-destinations.script
-                ];
+                scripts = lib.concatStringsSep "\n" (
+                  lib.concatMap (n: scriptsOf units.${n}) (lib.subtractLists (names bare) (names host))
+                );
                 passAsFile = [ "scripts" ];
+                nativeBuildInputs = [ pkgs.gawk ];
               }
               ''
-                reads=$(grep -E 'zfs (get|list)( [^|;)]*)? -r( |$)' "$scriptsPath" | grep -v '^ *#' || true)
-                [ -n "$reads" ] || { echo "FAIL — no recursive read found: the pattern no longer matches" >&2; exit 1; }
-                bad=$(printf '%s\n' "$reads" | grep -v -- ' -t filesystem,volume ' || true)
-                [ -z "$bad" ] || { printf 'FAIL — a recursive read without a type:\n%s\n' "$bad" >&2; exit 1; }
-                echo "every recursive read names its types" > $out
+                # one example per spelling; the scanner must refuse each
+                refused() {
+                  cat > example
+                  if awk -f ${scanner} example > /dev/null; then
+                    echo "FAIL — not refused:" >&2; cat example >&2; exit 1
+                  fi
+                }
+                echo 'zfs list -r tank' | refused
+                echo 'zfs list -rH -o name tank' | refused
+                echo 'zfs list -Hr -o name tank' | refused
+                echo 'zfs list -H -d 3 tank' | refused
+                printf 'zfs list -H -o name \\\n  -r tank\n' | refused
+                echo 'ssh box "zfs list -r" tank' | refused
+                echo 'zfs get -o "a;b" -r all tank' | refused
+                echo 'zfs get -o "a|b" -r all tank' | refused
+                echo 'zfs list -r -t filesystem tank; zfs list -r other' | refused
+                printf '%s\n' 'zfs list -H -o name -r -t filesystem,volume tank | sort -r' \
+                  'zfs list -H -o name tank | sort -rn' '[ "$(zfs get -H -o value type "$ds")" = "volume" ]' > good
+                awk -f ${scanner} good
+
+                awk -f ${scanner} "$scriptsPath" | tee $out
               '';
 
           # 3a2. A source leaf whose destination dataset does not exist (a dataset made since the last bootstrap run) must become a

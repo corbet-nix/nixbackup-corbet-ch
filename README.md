@@ -54,7 +54,7 @@ each missing destination dataset with one `zfs send -w | zfs receive -u`.
 |---|---|---|---|
 | `nixbackup.autobootstrap.enable` | bool | `false` | Enable the bootstrap service and timer. |
 | `nixbackup.autobootstrap.sourcePool` | string | required (no default) | Root dataset scanned recursively for plan roots. |
-| `nixbackup.autobootstrap.enabledProperty` | string | `"org.nixbackup:enabled"` | Local user-property marking a plan root when its value is `on`. |
+| `nixbackup.autobootstrap.enabledProperty` | string | `"org.nixbackup:enabled"` | Local user-property marking a plan root when its value is `on`. Only filesystems and volumes are read: a property set locally on a snapshot does not make it a root. |
 | `nixbackup.autobootstrap.destinationProperty` | string | `"org.nixbackup:destination"` | User-property on a plan root holding its destination dataset. |
 | `nixbackup.autobootstrap.declaredDestinations` | attrs of string | `{ }` | Declared source-to-destination map; wins over the stored property and seeds the root even when its properties are not stored yet. |
 | `nixbackup.autobootstrap.excludePatterns` | list of string | `[ ]` | Dataset prefixes (exact or `prefix/*`) skipped on both sides. |
@@ -92,7 +92,7 @@ Each result is `POST <pushUrl>/<group>_<name><pushUrlSuffix>?success=<true|false
 | `...pendingSince` | null or string | `null` | `stampfile` only: a file whose time is the target's registration; a missing stamp is pending (healthy, with the reason) until one limit has passed since then. |
 | `...excludePatterns` | list of string | `[ ]` | `zfs-dynamic` only: prefixes excluded from the structural diff and freshness scan on both sides. |
 | `...retainedDestinationPatterns` | list of string | `[ ]` | `zfs-dynamic` only: destination prefixes accepted as deliberately retained after their source disappeared. |
-| `...enabledProperty` | string | `"org.nixbackup:enabled"` | `zfs-dynamic` only: plan-root property, kept in sync with `autobootstrap`. |
+| `...enabledProperty` | string | `"org.nixbackup:enabled"` | `zfs-dynamic` only: plan-root property, kept in sync with `autobootstrap`. A snapshot is never a root. |
 | `...destinationProperty` | string | `"org.nixbackup:destination"` | `zfs-dynamic` only: destination property, kept in sync with `autobootstrap`. |
 | `...scanRoot` | string | `""` | `zfs-dynamic` only: root scanned for plan roots; required for that kind. |
 | `...cadence` | null or cadence submodule | `null` | `zfs-dynamic` only: cadence-aware deadline instead of the flat `maxAgeHours`. |
