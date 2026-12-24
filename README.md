@@ -102,6 +102,9 @@ Setting `declaredDestinations` (here or on `autobootstrap`) stops the search for
 neither seeded nor watched, and nobody is told. Before it is first set, compare the stored plans with the declared list once by hand, and
 put the declared list as evaluated into the text of the commit that sets it.
 
+A `zfs-dynamic` target's journal line ends with the number of source datasets it held against their destinations. Declared plans with no
+dataset to look at are a finding (`looked-at-no-dataset`).
+
 #### `nixbackup.monitor.targets.<name>.cadence` and `nixbackup.monitor.journalChecks.<name>.since`
 
 | option | type | default | purpose |

@@ -1308,6 +1308,16 @@
                   exit 1
                 }
                 echo "ok   — declared plans are read without a search"
+                [ "$ZLOOKED" = 2 ] || { echo "FAIL — looked at $ZLOOKED datasets, wanted 2" >&2; exit 1; }
+
+                sed -i 's|^\( *\)declare -A ZDECLARED=(.*)$|\1declare -A ZDECLARED=([example-hot/nothing]=example-cold/backups/nothing)|' dynamic-scan.sh
+                fail=""
+                oldest=""
+                . ./dynamic-scan.sh
+                case "$ZLOOKED:$fail" in
+                  0:*looked-at-no-dataset*) echo "ok   — declared plans with no dataset to look at are a finding" ;;
+                  *) echo "FAIL — nothing to look at: looked=$ZLOOKED findings '$fail'" >&2; exit 1 ;;
+                esac
 
                 echo "destination-only lifecycle is classified correctly" > $out
               '';
@@ -1315,7 +1325,8 @@
           # `zfs get -r` walks every snapshot unless a type is named (`zfs list -r` too, on a pool with listsnapshots=on):
           # minutes on a large pool, during which writers wait. No unit does that: every `zfs get` or `zfs list` with -r or -d,
           # alone or among other letters, names its types with -t. Read: the scripts of ALL units the modules add.
-          # Not seen: a command whose program or verb comes from a variable ($ZFS, zfs "$verb"), and a script file a unit only points to.
+          # A command line that names script files (ExecStart = "bash .../x.sh %i") has those files read too.
+          # Not seen: a command whose program or verb comes from a variable ($ZFS, zfs "$verb"), and a file that a script calls or sources.
           recursive-reads-do-not-walk-snapshots =
             let
               bare = lib.nixosSystem {
@@ -1339,7 +1350,19 @@
                     "ExecStop"
                   ]
                 );
+              # the command lines written as strings; the files they name are read in the build
+              linesOf =
+                u:
+                lib.filter lib.isString (
+                  lib.concatMap (n: lib.toList (u.serviceConfig.${n} or [ ])) [
+                    "ExecStartPre"
+                    "ExecStart"
+                    "ExecStartPost"
+                    "ExecStop"
+                  ]
+                );
               names = c: builtins.attrNames c.config.systemd.services;
+              added = lib.subtractLists (names bare) (names host);
               # joins continued lines, then cuts every command at its first unquoted ; | & or )
               scanner = pkgs.writeText "recursive-reads.awk" ''
                 { line = line $0; if (sub(/\\$/, " ", line)) next }
@@ -1367,10 +1390,12 @@
             in
             pkgs.runCommand "nixbackup-check-recursive-reads"
               {
-                scripts = lib.concatStringsSep "\n" (
-                  lib.concatMap (n: scriptsOf units.${n}) (lib.subtractLists (names bare) (names host))
-                );
-                passAsFile = [ "scripts" ];
+                scripts = lib.concatStringsSep "\n" (lib.concatMap (n: scriptsOf units.${n}) added);
+                commandLines = lib.concatStringsSep "\n" (lib.concatMap (n: linesOf units.${n}) added);
+                passAsFile = [
+                  "scripts"
+                  "commandLines"
+                ];
                 nativeBuildInputs = [ pkgs.gawk ];
               }
               ''
@@ -1394,7 +1419,26 @@
                   'zfs list -H -o name tank | sort -rn' '[ "$(zfs get -H -o value type "$ds")" = "volume" ]' > good
                 awk -f ${scanner} good
 
-                awk -f ${scanner} "$scriptsPath" | tee $out
+                # the text files that command lines name
+                named() {
+                  set -f
+                  for w in $(cat "$1"); do
+                    w=$(printf '%s' "$w" | sed "s/^[-+@!:]*//; s/[\"']//g")
+                    case $w in /*) if [ -f "$w" ] && grep -Iq . "$w"; then cat "$w"; echo; fi ;; esac
+                  done
+                  set +f
+                }
+                echo 'zfs list -r tank' > called.sh
+                echo "-/bin/sh $PWD/called.sh %i" > line
+                named line > found
+                if awk -f ${scanner} found > /dev/null; then echo "FAIL — a script named by a command line was not read" >&2; exit 1; fi
+
+                named "$commandLinesPath" > called
+                grep -q 'seed $b: ready' called || { echo "FAIL — the seed script of app-receiver was not read" >&2; exit 1; }
+                grep -qF "$(sed -n 3p ${./scripts/app-backups/verify.sh})" called || { echo "FAIL — verify.sh of app-receiver was not read" >&2; exit 1; }
+
+                cat "$scriptsPath" called > all
+                awk -f ${scanner} all | tee $out
               '';
 
           # 3a2. A source leaf whose destination dataset does not exist (a dataset made since the last bootstrap run) must become a

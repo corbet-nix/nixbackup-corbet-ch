@@ -551,7 +551,7 @@ in
           if curl -sf -g -m 15 -o /dev/null -X POST \
                ''${token:+-H "Authorization: Bearer $token"} \
                "$PUSHURL/$key$PUSHSUFFIX?success=$ok&error=$(printf '%s' "$err" | urlenc)"; then
-            echo "nixbackup-monitor: $name success=$ok ''${err:+($err)}"
+            echo "nixbackup-monitor: $name success=$ok ''${err:+($err)}''${ZLOOKED:+ [$ZLOOKED datasets looked at]}"
           else
             echo "nixbackup-monitor: WARN push failed for $name (endpoint unreachable?)" >&2
           fi
@@ -746,7 +746,13 @@ in
                 # Every `zfs list` and `zfs get` holds the pool's configuration lock dataset by dataset and reads from disk under it, so
                 # writers of the pool wait: the reads are few, each one names all its datasets at once, and each names its types (without
                 # them `zfs get -r`, and `zfs list -r` on a pool with listsnapshots=on, walk every snapshot).
-                declare -A ZDECLARED=(${lib.concatStringsSep " " (lib.mapAttrsToList (src: dst: "[${lib.escapeShellArg src}]=${lib.escapeShellArg dst}") t.declaredDestinations)})
+                declare -A ZDECLARED=(${
+                  lib.concatStringsSep " " (
+                    lib.mapAttrsToList (
+                      src: dst: "[${lib.escapeShellArg src}]=${lib.escapeShellArg dst}"
+                    ) t.declaredDestinations
+                  )
+                })
                 declare -A ZDSTOF=()
                 ZP_ROOTS=()
                 if [ "''${#ZDECLARED[@]}" -gt 0 ]; then
@@ -790,6 +796,9 @@ in
                 declare -A ZHAVE=()
                 for zds in "''${ZDST_LIST[@]:-}"; do [ -z "$zds" ] || ZHAVE["$zds"]=1; done
 
+                # how many source datasets were held against their destination: a monitor that watches nothing must not read like one
+                # that finds nothing
+                ZLOOKED=0
                 ZLEAVES=()
                 for zi in "''${!ZROOTS[@]}"; do
                   zroot=''${ZROOTS[$zi]}
@@ -806,6 +815,7 @@ in
                   for src_ds in "''${ZSRC_ALL[@]:-}"; do
                     [ -z "$src_ds" ] && continue
                     is_excluded "$src_ds" && continue
+                    ZLOOKED=$((ZLOOKED + 1))
                     zrel="''${src_ds#"$zroot"}"
                     zdst_ds="$zdst$zrel"
                     ZEXPECTED["$zdst_ds"]=1
@@ -859,6 +869,10 @@ in
                   unset ZEXPECTED
                 done
 
+                if [ "''${#ZDECLARED[@]}" -gt 0 ] && [ "$ZLOOKED" -eq 0 ]; then
+                  fail="$fail looked-at-no-dataset"
+                fi
+
                 # The newest snapshot of every leaf, all leaves in ONE listing, their own snapshots only (-d 1).
                 declare -A ZNEWEST=()
                 if [ "''${#ZLEAVES[@]}" -gt 0 ]; then
@@ -902,24 +916,29 @@ in
                       fi
                     ''
                   else
-                    (if (t.kind == "stampfile" && t.runtimeFile != null) then ''
-                      if [ $(( now - oldest )) -gt "$limit_s" ]; then
-                        push ${lib.escapeShellArg name} false "stale: ''${agehrs}h old (limit $(( limit_s / 60 )) min: the schedule's period plus the measured run)$detail"
+                    (
+                      if (t.kind == "stampfile" && t.runtimeFile != null) then
+                        ''
+                          if [ $(( now - oldest )) -gt "$limit_s" ]; then
+                            push ${lib.escapeShellArg name} false "stale: ''${agehrs}h old (limit $(( limit_s / 60 )) min: the schedule's period plus the measured run)$detail"
+                          else
+                            push ${lib.escapeShellArg name} true ""
+                          fi
+                        ''
                       else
-                        push ${lib.escapeShellArg name} true ""
-                      fi
-                    '' else ''
-                      if [ "$agehrs" -gt ${toString t.maxAgeHours} ]; then
-                        push ${lib.escapeShellArg name} false "stale: ''${agehrs}h old (limit ${toString t.maxAgeHours}h)$detail"
-                      elif [ -n "$detail" ]; then
-                        # Fresh enough, but the tree carries a truncated receive --
-                        # that is a failure of integrity even when age passes.
-                        # Never reported as healthy.
-                        push ${lib.escapeShellArg name} false "integrity: ''${agehrs}h old but$detail"
-                      else
-                        push ${lib.escapeShellArg name} true ""
-                      fi
-                    '')
+                        ''
+                          if [ "$agehrs" -gt ${toString t.maxAgeHours} ]; then
+                            push ${lib.escapeShellArg name} false "stale: ''${agehrs}h old (limit ${toString t.maxAgeHours}h)$detail"
+                          elif [ -n "$detail" ]; then
+                            # Fresh enough, but the tree carries a truncated receive --
+                            # that is a failure of integrity even when age passes.
+                            # Never reported as healthy.
+                            push ${lib.escapeShellArg name} false "integrity: ''${agehrs}h old but$detail"
+                          else
+                            push ${lib.escapeShellArg name} true ""
+                          fi
+                        ''
+                    )
                 }
               fi
             )
