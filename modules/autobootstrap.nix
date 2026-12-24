@@ -111,6 +111,10 @@ in
         `enabledProperty` is not stored yet (a plan added in the same deploy). When not empty these are
         the only plan roots: `sourcePool` is not searched for stored plans, which on a large pool saves a
         walk of every dataset. Empty: the plans are the datasets that store `enabledProperty`.
+
+        With it set, a plan stored in a property and not declared here is not seeded, and nothing says so. Before it is first
+        set, compare the stored plans with the declared list once by hand, and put the declared list as evaluated into the text
+        of the commit that sets it.
       '';
     };
 

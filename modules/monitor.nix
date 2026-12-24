@@ -280,6 +280,10 @@ let
           kind zfs-dynamic only: plan root → destination, as declared by whatever writes the plans (the same meaning as
           `nixbackup.autobootstrap.declaredDestinations`). When not empty these are the plan roots: `scanRoot` is not searched and no
           destination property is read, which on a large pool saves a walk of every dataset.
+
+          A plan stored in a property and not declared here is then not watched, and nothing says so. Before this option is
+          first set, compare the stored plans with the declared list once by hand, and put the declared list as evaluated into
+          the text of the commit that sets it.
         '';
       };
 

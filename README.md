@@ -93,9 +93,14 @@ Each result is `POST <pushUrl>/<group>_<name><pushUrlSuffix>?success=<true|false
 | `...excludePatterns` | list of string | `[ ]` | `zfs-dynamic` only: prefixes excluded from the structural diff and freshness scan on both sides. |
 | `...retainedDestinationPatterns` | list of string | `[ ]` | `zfs-dynamic` only: destination prefixes accepted as deliberately retained after their source disappeared. |
 | `...enabledProperty` | string | `"org.nixbackup:enabled"` | `zfs-dynamic` only: plan-root property, kept in sync with `autobootstrap`. A snapshot is never a root. |
+| `...declaredDestinations` | attrs of string | `{ }` | `zfs-dynamic` only: plan root → destination. When not empty these are the only plan roots; a stored plan that is not declared is not watched, and nothing says so. Before it is first set, see below. |
 | `...destinationProperty` | string | `"org.nixbackup:destination"` | `zfs-dynamic` only: destination property, kept in sync with `autobootstrap`. |
 | `...scanRoot` | string | `""` | `zfs-dynamic` only: root scanned for plan roots; required for that kind. |
 | `...cadence` | null or cadence submodule | `null` | `zfs-dynamic` only: cadence-aware deadline instead of the flat `maxAgeHours`. |
+
+Setting `declaredDestinations` (here or on `autobootstrap`) stops the search for stored plans: a plan that is stored and not declared is
+neither seeded nor watched, and nobody is told. Before it is first set, compare the stored plans with the declared list once by hand, and
+put the declared list as evaluated into the text of the commit that sets it.
 
 #### `nixbackup.monitor.targets.<name>.cadence` and `nixbackup.monitor.journalChecks.<name>.since`
 
