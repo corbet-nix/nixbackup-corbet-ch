@@ -728,8 +728,10 @@ in
 
                 # Ground truth, never a hand-list: every plan root actually
                 # declared via the enabled-property, discovered fresh on every
-                # single evaluation.
-                mapfile -t ZP_ROOTS < <(zfs get -s local -Ho name,value ${lib.escapeShellArg t.enabledProperty} -r ${lib.escapeShellArg t.scanRoot} 2>/dev/null | awk '$2=="on"{print $1}')
+                # single evaluation. Every recursive read names its types: without them
+                # `zfs get -r` (and `zfs list -r` on a pool with listsnapshots=on) walks
+                # every snapshot, for minutes on a large pool, and writers wait.
+                mapfile -t ZP_ROOTS < <(zfs get -s local -Ho name,value ${lib.escapeShellArg t.enabledProperty} -r -t filesystem,volume ${lib.escapeShellArg t.scanRoot} 2>/dev/null | awk '$2=="on"{print $1}')
                 if [ "''${#ZP_ROOTS[@]}" -eq 0 ]; then
                   fail="$fail no-plans-found-via-${t.enabledProperty}"
                 fi
@@ -749,7 +751,7 @@ in
                   # destination as the freshness authority makes a safely retained
                   # replica look like a stalled active source after that source is
                   # deliberately retired.
-                  mapfile -t ZSRC_ALL < <(zfs list -H -o name -r "$zroot" 2>/dev/null)
+                  mapfile -t ZSRC_ALL < <(zfs list -H -o name -r -t filesystem,volume "$zroot" 2>/dev/null)
                   declare -A ZEXPECTED=()
 
                   # ── structural completeness: every source child must exist at dest ──
@@ -777,7 +779,7 @@ in
                   # retained historical replica. This is what turns an unplanned
                   # source deletion red with the exact path, instead of silently
                   # accepting it or misreporting it later as generic staleness. ──
-                  mapfile -t ZDST_ALL < <(zfs list -H -o name -r "$zdst" 2>/dev/null)
+                  mapfile -t ZDST_ALL < <(zfs list -H -o name -r -t filesystem,volume "$zdst" 2>/dev/null)
                   for zds in "''${ZDST_ALL[@]:-}"; do
                     [ -z "$zds" ] && continue
                     is_excluded "$zds" && continue

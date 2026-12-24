@@ -1242,13 +1242,13 @@
                 cat > ./mockbin/zfs <<'MOCK_ZFS'
                 #!${pkgs.bash}/bin/bash
                 case "$*" in
-                  "get -s local -Ho name,value org.nixbackup:enabled -r example-hot")
+                  "get -s local -Ho name,value org.nixbackup:enabled -r -t filesystem,volume example-hot")
                     printf '%s\n' 'example-hot/data on'
                     ;;
                   "get -Ho value org.nixbackup:destination example-hot/data")
                     printf '%s\n' 'example-cold/backups/data'
                     ;;
-                  "list -H -o name -r example-hot/data")
+                  "list -H -o name -r -t filesystem,volume example-hot/data")
                     printf '%s\n' 'example-hot/data' 'example-hot/data/live'
                     ;;
                   "list -H -o name example-cold/backups/data")
@@ -1257,7 +1257,7 @@
                   "list -H -o name example-cold/backups/data/live")
                     printf '%s\n' 'example-cold/backups/data/live'
                     ;;
-                  "list -H -o name -r example-cold/backups/data")
+                  "list -H -o name -r -t filesystem,volume example-cold/backups/data")
                     printf '%s\n' \
                       'example-cold/backups/data' \
                       'example-cold/backups/data/live' \
@@ -1303,6 +1303,26 @@
                 echo "destination-only lifecycle is classified correctly" > $out
               '';
 
+          # `zfs get -r` walks every snapshot unless a type is named (`zfs list -r` too, on a pool with listsnapshots=on):
+          # minutes on a large pool, during which writers wait. No unit does that.
+          recursive-reads-do-not-walk-snapshots =
+            pkgs.runCommand "nixbackup-check-recursive-reads"
+              {
+                scripts = lib.concatStringsSep "\n" [
+                  units.nixbackup-monitor.script
+                  units.nixbackup-autobootstrap.script
+                  units.nixbackup-destinations.script
+                ];
+                passAsFile = [ "scripts" ];
+              }
+              ''
+                reads=$(grep -E 'zfs (get|list)( [^|;)]*)? -r( |$)' "$scriptsPath" | grep -v '^ *#' || true)
+                [ -n "$reads" ] || { echo "FAIL — no recursive read found: the pattern no longer matches" >&2; exit 1; }
+                bad=$(printf '%s\n' "$reads" | grep -v -- ' -t filesystem,volume ' || true)
+                [ -z "$bad" ] || { printf 'FAIL — a recursive read without a type:\n%s\n' "$bad" >&2; exit 1; }
+                echo "every recursive read names its types" > $out
+              '';
+
           # 3a2. A source leaf whose destination dataset does not exist (a dataset made since the last bootstrap run) must become a
           #      FINDING ("missing-on-dest", "no-snapshot"), never an abort: the unit script runs under `set -e` and `pipefail`, so
           #      `e=$(zfs list ... | sort | tail -1)` of a missing dataset used to end the whole monitor silently (exit 1, nothing logged),
@@ -1325,13 +1345,13 @@
                 cat > ./mockbin/zfs <<'MOCK_ZFS'
                 #!${pkgs.bash}/bin/bash
                 case "$*" in
-                  "get -s local -Ho name,value org.nixbackup:enabled -r example-hot")
+                  "get -s local -Ho name,value org.nixbackup:enabled -r -t filesystem,volume example-hot")
                     printf '%s\n' 'example-hot/data on'
                     ;;
                   "get -Ho value org.nixbackup:destination example-hot/data")
                     printf '%s\n' 'example-cold/backups/data'
                     ;;
-                  "list -H -o name -r example-hot/data")
+                  "list -H -o name -r -t filesystem,volume example-hot/data")
                     printf '%s\n' 'example-hot/data' 'example-hot/data/live' 'example-hot/data/new'
                     ;;
                   "list -H -o name example-cold/backups/data")
@@ -1340,7 +1360,7 @@
                   "list -H -o name example-cold/backups/data/live")
                     printf '%s\n' 'example-cold/backups/data/live'
                     ;;
-                  "list -H -o name -r example-cold/backups/data")
+                  "list -H -o name -r -t filesystem,volume example-cold/backups/data")
                     printf '%s\n' 'example-cold/backups/data' 'example-cold/backups/data/live'
                     ;;
                   "list -t snapshot -H -o creation -p -d 1 example-cold/backups/data/live")

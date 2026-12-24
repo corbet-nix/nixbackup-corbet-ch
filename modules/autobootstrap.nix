@@ -69,7 +69,7 @@ in
       example = "tank";
       description = ''
         Root dataset (typically a whole pool, e.g. "tank") scanned
-        recursively (`zfs get -r`) for `enabledProperty`. Every dataset
+        recursively (filesystems and volumes, never snapshots) for `enabledProperty`. Every dataset
         found with that property set to "on" (with LOCAL scope) is treated
         as a replication plan root and becomes a bootstrap candidate.
       '';
@@ -174,7 +174,7 @@ in
           return 1
         }
 
-        mapfile -t ROOTS < <(zfs get -s local -Ho name,value ${lib.escapeShellArg cfg.enabledProperty} -r ${lib.escapeShellArg cfg.sourcePool} 2>/dev/null | awk '$2=="on"{print $1}')
+        mapfile -t ROOTS < <(zfs get -s local -Ho name,value ${lib.escapeShellArg cfg.enabledProperty} -r -t filesystem,volume ${lib.escapeShellArg cfg.sourcePool} 2>/dev/null | awk '$2=="on"{print $1}')
         # The declared destinations (declaredDestinations): they win over the stored property, and a declared root is seeded even
         # before its plan properties are stored.
         declare -A DECLARED=(${lib.concatStringsSep " " (lib.mapAttrsToList (src: dst: "[${lib.escapeShellArg src}]=${lib.escapeShellArg dst}") cfg.declaredDestinations)})
@@ -213,7 +213,7 @@ in
             dst_ds="$dst$rel"
             zfs list -H -o name "$dst_ds" >/dev/null 2>&1 && continue
             missing+=("$src_ds:$dst_ds")
-          done < <(zfs list -H -o name -r "$root" 2>/dev/null | tail -n +2)
+          done < <(zfs list -H -o name -r -t filesystem,volume "$root" 2>/dev/null | tail -n +2)
         done
 
         if [ "''${#missing[@]}" -gt 0 ]; then
