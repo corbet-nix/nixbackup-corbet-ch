@@ -24,11 +24,16 @@
 }:
 let
   planFile = pkgs.writeText "${name}-plan.json" (builtins.toJSON plan);
-  negativeTree = pkgs.writeTextDir "${fraDir}/nobackup/pvc.yaml" ''
+  negativePvc = pkgs.writeText "pvc.yaml" ''
     apiVersion: v1
     kind: PersistentVolumeClaim
     metadata: { name: data, namespace: nobackup }
     spec: { accessModes: [ ReadWriteOnce ], resources: { requests: { storage: 1Gi } } }
+  '';
+  # Both directories are there: from cbkp 0.1.3 on a missing one fails by itself, before the unplanned claim is looked at.
+  negativeTree = pkgs.runCommand "${name}-negative-tree" { } ''
+    install -D -m 0444 ${negativePvc} $out/${pkgs.lib.escapeShellArg fraDir}/nobackup/pvc.yaml
+    mkdir -p $out/${pkgs.lib.escapeShellArg nasDir}
   '';
 in
 pkgs.runCommand name
