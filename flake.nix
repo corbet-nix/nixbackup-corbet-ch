@@ -809,6 +809,33 @@
                 echo "all assertions held" > $out
               '';
 
+          # The S3 pull (scripts/app-backups/pull.sh), EXECUTED with a stand-in `rclone` that lists what the file `listing` holds: a source that lists nothing after
+          # a run that listed something never reaches the sync; a bucket that was always empty, a first run and a filled one do.
+          appbackups-pull-empty =
+            pkgs.runCommand "nixbackup-check-appbackups-pull-empty" { }
+              ''
+                mkdir -p bin backup/.app-backup arrived
+                printf '#!%s\ncase $1 in lsf) cat %s/listing ;; *) echo "$1" >> %s/calls ;; esac\n' "${pkgs.runtimeShell}" "$PWD" "$PWD" > bin/rclone
+                chmod +x bin/rclone
+                sed -e "s|/backup|$PWD/backup|g" -e "s|/arrived|$PWD/arrived|g" ${./scripts/app-backups/pull.sh} > pull.sh
+                echo d > backup/.app-backup/dataset
+                : > backup/.app-backup/ready
+                run() { : > calls; PATH="$PWD/bin:$PATH" BUCKET=b DATASET=d sh pull.sh > log 2>&1; }
+                synced() { grep -qx sync calls; }
+
+                : > listing
+                run && synced || { echo "FAIL — the first run of an empty bucket" >&2; cat log; exit 1; }
+                run && synced || { echo "FAIL — a bucket that stays empty" >&2; cat log; exit 1; }
+                printf 'a\t1\n' > listing
+                run && synced || { echo "FAIL — a bucket with an object" >&2; cat log; exit 1; }
+                : > listing
+                for again in 1 2; do
+                  if run || synced; then echo "FAIL — an emptied source was synced (run $again)" >&2; cat log; exit 1; fi
+                  grep -q 'not synced' log || { echo "FAIL — the refusal does not say why" >&2; cat log; exit 1; }
+                done
+                echo "all assertions held" > $out
+              '';
+
           # lib.appBackups on a small list with one app of each kind: the generated objects carry what the scripts rely on.
           appbackups-lib-generates =
             let

@@ -11,7 +11,8 @@
 #   3. rclone sync: only objects whose size (and, unless the bucket is compared by size only, modification time) differ are fetched;
 #      the source's modification times are the gateway's own (--use-server-modtime: no HEAD per object). History is the dataset's
 #      snapshots, not dated folders. The gateway lists its own metadata; nothing here lists the object store behind it;
-#   4. the source is listed (path TAB size) BEFORE the sync (.app-backup/source.before.tsv) and AFTER it (.app-backup/source.tsv), then the
+#   4. a source that lists no object where the last completed run listed some is refused before the sync;
+#   5. the source is listed (path TAB size) BEFORE the sync (.app-backup/source.before.tsv) and AFTER it (.app-backup/source.tsv), then the
 #      arrival stamp. A live bucket changes during a long sync (5 objects in 40 minutes in one case); the verification demands every
 #      object of both listings (same path and size) and tolerates only what changed between them (see verify.sh).
 set -eu
@@ -34,6 +35,10 @@ done
 list() { rclone lsf -R --files-only --format ps --separator "$(printf '\t')" --fast-list --filter-from "/filters/$BUCKET" $conn "src:$BUCKET"; }
 list >/backup/.app-backup/source.before.tsv.tmp
 mv -f /backup/.app-backup/source.before.tsv.tmp /backup/.app-backup/source.before.tsv
+# source.tsv is the list of the last completed run: it stays as it is here, so every later run refuses too, until objects are there again
+if [ ! -s /backup/.app-backup/source.before.tsv ] && [ -s /backup/.app-backup/source.tsv ]; then
+  die "the bucket lists no object and the last completed run listed some: not synced (an empty or wrong bucket would delete the copy; if it was emptied on purpose, remove .app-backup/source.tsv of the copy)"
+fi
 cmp=
 [ "$COMPARE" = size ] && cmp=--size-only
 rclone sync "src:$BUCKET" /backup $cmp --use-server-modtime --fast-list --filter '- /.app-backup/**' \
