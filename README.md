@@ -769,9 +769,9 @@ claim proves nothing. All manifest scanning stays in the `cbkp` binary. The resu
 
 `nixbackup.lib.appBackupImage { inherit pkgs; }` (optionally `name`) builds a
 layered image containing `cbkp` (fetched from its release by version and
-hash, `releases.nix`), rsync and an ssh client; the push runs `cbkp push`. The default image name is defined in
+hash, `pins.json`), rsync and an ssh client; the push runs `cbkp push`. The default image name is defined in
 `pkgs/app-backup-image.nix`. An optional `cbkpPackage` argument supplies the `cbkp` release package to layer in
-instead (defaulting to the release pinned in `releases.nix`), so a caller can use another `cbkp` build and an
+instead (defaulting to the release pinned in `pins.json`), so a caller can use another `cbkp` build and an
 offline check can build and inspect the image with a stub package.
 
 ## Checks and tests

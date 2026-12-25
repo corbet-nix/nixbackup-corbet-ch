@@ -126,7 +126,7 @@
         # Per-app backups from ONE declared list (lib/app-backups.nix): the Kubernetes objects of the senders and the receiver, the
         # secrets-sync entries, the receiver's and the senders' module values, a generated table. `appBackups { inherit lib; } { apps; site; }`.
         appBackups = import ./lib/app-backups.nix;
-        # The released backup program itself, for a unit that runs one of its commands (releases.nix pins it): `cbkp { inherit pkgs; }`.
+        # The released backup program itself, for a unit that runs one of its commands (pins.json pins it): `cbkp { inherit pkgs; }`.
         cbkp = import ./pkgs/cbkp.nix;
         # The image of the files pushes (cbkp from its release, rsync, ssh): `appBackupImage { inherit pkgs; }` -> a dockerTools image (imageTag = its content hash).
         appBackupImage = import ./pkgs/app-backup-image.nix;
@@ -215,6 +215,8 @@
               '';
         in
         {
+          released-pins = import ./checks/pins.nix { inherit pkgs; };
+
           # 1. Does everything still evaluate? Catches type errors, failed
           #    assertions and option renames across all three modules at once.
           #
